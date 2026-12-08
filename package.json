@@ -1,0 +1,16 @@
+{
+  "name": "ink-sanguosha-ai",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "license": "MIT",
+  "description": "Multi-mode deep reinforcement learning AI & ONNX inference server for Ink Sanguosha (Standard Identity, Military8, Kingdoms).",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Friedforks/ink-sanguosha-ai.git"
+  },
+  "scripts": {
+    "test:ts": "node --import ../ink-sanguosha/node_modules/tsx/dist/loader.mjs --test ts/featurizer.test.ts",
+    "collect:bc": "node --import ../ink-sanguosha/node_modules/tsx/dist/loader.mjs ts/collect-bc.ts"
+  }
+}

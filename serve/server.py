@@ -1,0 +1,896 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import traceback
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import onnxruntime as ort
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from online_learner import LiveOnlineLearner, make_optimized_ort_session
+
+AI_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_ONNX = Path(os.environ.get("INK_ONNX_PATH", str(AI_DIR / "checkpoints" / "ink_policy.onnx")))
+DEFAULT_VOCAB = DEFAULT_ONNX.parent / "vocab.json"
+DEFAULT_MAPS = DEFAULT_ONNX.parent / "vocab_maps.json"
+MILITARY8_ONNX = DEFAULT_ONNX.parent / "ink_policy_military8.onnx"
+KINGDOMS_ONNX = DEFAULT_ONNX.parent / "ink_policy_kingdoms.onnx"
+KINGDOMS_VOCAB = DEFAULT_ONNX.parent / "vocab_kingdoms.json"
+KINGDOMS_MAPS = DEFAULT_ONNX.parent / "vocab_maps_kingdoms.json"
+
+app = FastAPI(title="Ink Sanguosha RL Inference Server", version="4.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$|^https://[a-z0-9-]+\.trycloudflare\.com$",
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+_sess_lock = threading.RLock()
+_sessions: dict[str, ort.InferenceSession] = {}
+_vocabs: dict[str, dict[str, Any]] = {}
+_maps_by_key: dict[str, dict[str, Any]] = {}
+
+
+def _swap_session(route_key: str, new_sess: ort.InferenceSession) -> None:
+    with _sess_lock:
+        _sessions[route_key] = new_sess
+
+
+_online_learner = LiveOnlineLearner(on_swap=_swap_session)
+
+# Per-seat anti-cancel-loop memory for live OpenAI requests
+_cancel_guards: dict[str, dict[str, Any]] = {}
+_schema_logged = False
+
+CONSERVATIVE_PREFIXES = {"pass", "end", "cancel", "done"}
+AGGRESSIVE_CARDS = {
+    "杀", "火杀", "雷杀", "决斗", "南蛮入侵", "万箭齐发", "火攻",
+    "过河拆桥", "顺手牵羊", "借刀杀人", "乐不思蜀", "兵粮寸断",
+}
+DEFENSIVE_CARDS = {
+    "闪", "桃", "酒", "无懈可击", "桃园结义", "八卦阵", "仁王盾",
+    "藤甲", "白银狮子", "的卢", "绝影", "爪黄飞电", "骅骝",
+}
+CARD_OPT_RE = re.compile(
+    r"^(?:card|wusheng|longdan|qixi|guose|liuli|discard|axe|spear|add|top|bottom|recast|pick|visible):(\d+)$"
+)
+TARGET_SEAT_RE = re.compile(r"^(?:seat|target):(\d+)$")
+TAIL_NUM_RE = re.compile(r":(\d+)$")
+
+
+def get_runtime(model_key: str = "standard") -> tuple[ort.InferenceSession, dict[str, Any], dict[str, Any]]:
+    with _sess_lock:
+        if model_key not in _sessions:
+            if model_key == "kingdoms" and KINGDOMS_ONNX.exists() and KINGDOMS_MAPS.exists():
+                onnx_path, vocab_path, maps_path = KINGDOMS_ONNX, KINGDOMS_VOCAB, KINGDOMS_MAPS
+            elif model_key == "military8" and MILITARY8_ONNX.exists():
+                onnx_path, vocab_path, maps_path = MILITARY8_ONNX, DEFAULT_VOCAB, DEFAULT_MAPS
+            else:
+                model_key = "standard"
+                if model_key in _sessions:
+                    return _sessions[model_key], _vocabs[model_key], _maps_by_key[model_key]
+                onnx_path, vocab_path, maps_path = DEFAULT_ONNX, DEFAULT_VOCAB, DEFAULT_MAPS
+            if not onnx_path.exists():
+                raise HTTPException(status_code=503, detail=f"ONNX model not found at {onnx_path}")
+            _vocabs[model_key] = json.loads(vocab_path.read_text(encoding="utf-8"))
+            _maps_by_key[model_key] = json.loads(maps_path.read_text(encoding="utf-8")) if maps_path.exists() else {}
+            _sessions[model_key] = make_optimized_ort_session(onnx_path)
+            print(f"[ONNX] Loaded optimized model '{model_key}' from {onnx_path.name}", flush=True)
+        return _sessions[model_key], _vocabs[model_key], _maps_by_key[model_key]
+
+
+@app.on_event("startup")
+def _preload_models() -> None:
+    for key in ("standard", "military8", "kingdoms"):
+        try:
+            get_runtime(key)
+        except Exception as exc:
+            print(f"[ONNX] Preload skip '{key}': {exc}", flush=True)
+
+
+def _clamp01(v: float) -> float:
+    return 0.0 if v < 0.0 else 1.0 if v > 1.0 else float(v)
+
+
+_RANK_MAP = {"A": 1, "J": 11, "Q": 12, "K": 13}
+
+
+def _parse_rank(val: Any) -> int:
+    if isinstance(val, int):
+        return max(0, min(13, val))
+    s = str(val or "").strip().upper()
+    if s in _RANK_MAP:
+        return _RANK_MAP[s]
+    try:
+        return max(0, min(13, int(s)))
+    except Exception:
+        return 0
+
+
+def _classify_prompt(prompt: str) -> int:
+    if not prompt:
+        return 0
+    if "选择你的武将" in prompt or "选将" in prompt:
+        return 1
+    if "出牌阶段" in prompt:
+        return 2
+    if "选择目标" in prompt or "指定" in prompt or "目标" in prompt:
+        return 3
+    if "闪" in prompt:
+        return 4
+    if "决斗" in prompt:
+        return 17
+    if "濒死" in prompt or "求桃" in prompt:
+        return 18
+    if "桃" in prompt:
+        return 6
+    if "无懈" in prompt:
+        return 7
+    if "弃牌" in prompt or "弃置" in prompt:
+        return 8
+    if "观星" in prompt:
+        return 10
+    if "五谷丰登" in prompt:
+        return 11
+    if any(k in prompt for k in ("获得", "抽", "顺手", "过河")):
+        return 12
+    if "改判" in prompt or "判定" in prompt:
+        return 13
+    if any(k in prompt for k in ("交给", "仁德", "遗计")):
+        return 14
+    if "花色" in prompt:
+        return 15
+    if "势力" in prompt:
+        return 16
+    if "打出" in prompt and "杀" in prompt:
+        return 5
+    if "发动" in prompt or "是否" in prompt:
+        return 9
+    return 0
+
+
+def _encode_from_openai_payload(
+    table: dict[str, Any],
+    decision: dict[str, Any],
+    maps: dict[str, Any],
+    options_override: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    v = maps["vocab"]
+    max_seats = v["maxSeats"]
+    max_hand = v["maxHand"]
+    max_events = v["maxEvents"]
+    max_options = v["maxOptions"]
+
+    players: list[dict[str, Any]] = table.get("players", [])
+    n = len(players)
+    seat = int(decision.get("seat", table.get("yourSeat", 0)))
+    self_p = players[seat] if 0 <= seat < n else {}
+    prompt = str(decision.get("prompt", ""))
+    prompt_type = _classify_prompt(prompt)
+
+    phases = maps["phases"]
+    factions = {f: i for i, f in enumerate(maps["factions"])}
+    roles = {r: i for i, r in enumerate(maps["roles"])}
+    suits = {s: i for i, s in enumerate(maps["suits"])}
+    card_types = {t: i for i, t in enumerate(maps["cardTypes"])}
+    ev_types = {t: i for i, t in enumerate(maps["eventTypes"])}
+    ev_stages = {s: i for i, s in enumerate(maps["eventStages"])}
+    prefixes = {p: i for i, p in enumerate(maps["actionPrefixes"])}
+    hero_to_id = maps["heroToId"]
+    card_to_id = maps["cardNameToId"]
+    skill_to_id = maps["skillToId"]
+    card_meta_type = maps["cardMetaType"]
+    card_meta_range = maps["cardMetaRange"]
+    hero_off = int(maps["heroOffset"])
+    skill_off = int(maps["skillOffset"])
+
+    def lookup_sym(name: str | None) -> int:
+        if not name:
+            return 0
+        if name in card_to_id:
+            return int(card_to_id[name])
+        if name in hero_to_id:
+            return hero_off + int(hero_to_id[name]) - 1
+        if name in skill_to_id:
+            return skill_off + int(skill_to_id[name]) - 1
+        return 0
+
+    def rel_seat(abs_s: Any) -> int:
+        if not isinstance(abs_s, int) or abs_s < 0 or abs_s >= n or n <= 0:
+            return max_seats
+        r = (abs_s - seat + n) % n
+        return r if r < max_seats else max_seats
+
+    # Helper to safely normalize card lists: supports full dicts, dict-of-slots, AND compactProjectedTurn tuples [id, name, suit, rank(, printedName)]
+    def _card_list(obj: Any) -> list[dict[str, Any]]:
+        if isinstance(obj, dict):
+            return [x for x in obj.values() if isinstance(x, dict)]
+        if not isinstance(obj, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for x in obj:
+            if isinstance(x, dict):
+                out.append(x)
+            elif isinstance(x, list) and len(x) >= 4:
+                out.append({"id": x[0], "name": x[1], "suit": x[2], "rank": x[3]})
+        return out
+
+    # Anti-loop guard per (seat, round, active) keyed by board state signature
+    hand_ids = [c.get("id") for c in _card_list(self_p.get("hand"))]
+    eq_ids = [c.get("id") for c in _card_list(self_p.get("equip"))]
+    state_sig = f"{hand_ids}|{eq_ids}|{self_p.get('hp')}|{table.get('deckCount')}|{table.get('discardCount')}"
+    g_key = f"{seat}:{table.get('round', 0)}:{table.get('active', -1)}"
+    guard = _cancel_guards.get(g_key)
+    if guard is None or guard["hand_sig"] != state_sig:
+        guard = {"hand_sig": state_sig, "last_play": None, "blocked": set(), "play_counts": {}}
+        _cancel_guards[g_key] = guard
+        if len(_cancel_guards) > 200:
+            _cancel_guards.clear()
+
+    # Resolution
+    resolving_raw = table.get("resolving")
+    if isinstance(resolving_raw, list):
+        res = resolving_raw[-1] if resolving_raw and isinstance(resolving_raw[-1], dict) else None
+    elif isinstance(resolving_raw, dict):
+        res = resolving_raw
+    else:
+        res = None
+
+    is_kg = int(v.get("seatIntDim", 9)) >= 10
+    hero_faction = maps.get("heroFaction") or {}
+    if is_kg:
+        if "选择主将" in prompt or "选择同势力副将" in prompt:
+            prompt_type = 1
+        elif "是否明置" in prompt:
+            prompt_type = 16
+        elif "选择奖励" in prompt:
+            prompt_type = 9
+
+    self_kg = self_p.get("kingdom") if isinstance(self_p.get("kingdom"), dict) else {}
+    my_priv_fac = str(hero_faction.get(str(self_kg.get("head") or ""), "")) if is_kg else ""
+    self_role_str = str(self_p.get("role") or "")
+    my_eff_side = self_role_str or my_priv_fac
+    i_am_amb = is_kg and self_role_str.startswith("野心家")
+
+    # 1. Global features [40]
+    gf = np.zeros((1, v["globalDim"]), dtype=np.float32)
+    phase_str = str(table.get("phase", ""))
+    p_idx = phases.index(phase_str) if phase_str in phases else 7
+    gf[0, p_idx] = 1.0
+    gf[0, 8] = _clamp01(float(table.get("round", 0)) / 25.0)
+    gf[0, 9] = _clamp01(float(table.get("deckCount", 0)) / 108.0)
+    gf[0, 10] = _clamp01(float(table.get("discardCount", 0)) / 108.0)
+    gf[0, 11] = n / max_seats
+    alive_list = [i for i, p in enumerate(players) if p.get("alive")]
+    alive_count = len(alive_list)
+    gf[0, 12] = alive_count / max_seats
+    if is_kg:
+        my_f = roles.get(my_priv_fac)
+        if my_f is not None:
+            gf[0, 13 + my_f] = 1.0
+    else:
+        my_r = roles.get(self_role_str)
+        if my_r is not None:
+            gf[0, 13 + my_r] = 1.0
+    active_seat = table.get("active")
+    gf[0, 17] = 1.0 if active_seat == seat else 0.0
+    gf[0, 18] = rel_seat(active_seat) / max_seats
+    gf[0, 19] = 1.0 if res and res.get("phase") == "resolving" else 0.0
+    gf[0, 20] = 1.0 if res and res.get("source") == seat else 0.0
+    gf[0, 21] = 1.0 if res and res.get("currentTarget") == seat else 0.0
+    gf[0, 22] = 1.0 if res and res.get("counter") else 0.0
+    gf[0, 23] = prompt_type / 18.0
+    gf[0, 24] = 1.0 if i_am_amb else 0.0
+
+    revealed_cnt = same_fac_rev = 0
+    dead_reb = dead_loy = dead_ren = 0
+    lord_hp_ratio = 0.0
+    for p in players:
+        pr = str(p.get("role") or "")
+        if is_kg:
+            if pr:
+                revealed_cnt += 1
+                if my_priv_fac and pr == my_priv_fac:
+                    same_fac_rev += 1
+        elif p.get("alive"):
+            if pr == "主公" and p.get("maxHp"):
+                lord_hp_ratio = _clamp01(float(p.get("hp", 0)) / float(p["maxHp"]))
+        else:
+            if pr == "反贼":
+                dead_reb += 1
+            elif pr == "忠臣":
+                dead_loy += 1
+            elif pr == "内奸":
+                dead_ren += 1
+    amb_risk = is_kg and (not self_role_str) and bool(my_priv_fac) and (same_fac_rev + 1 > n / 2.0)
+    if is_kg:
+        gf[0, 25] = (revealed_cnt / n) if n > 0 else 0.0
+        gf[0, 26] = (same_fac_rev / n) if n > 0 else 0.0
+        gf[0, 27] = 1.0 if revealed_cnt > 0 else 0.0
+    else:
+        gf[0, 25] = dead_reb / 4.0
+        gf[0, 26] = dead_loy / 2.0
+        gf[0, 27] = float(dead_ren)
+
+    # Extract public events & discard card counts from history.timeline or history list
+    hist_raw = table.get("history")
+    if isinstance(hist_raw, dict):
+        timeline = hist_raw.get("timeline") or []
+    elif isinstance(hist_raw, list):
+        timeline = hist_raw
+    else:
+        timeline = []
+    pub_events: list[dict[str, Any]] = []
+    d_peach = d_dodge = d_slash = d_null = d_aoe = d_ctrl = d_ind = d_draw2 = 0
+    for row in timeline:
+        kind = ""
+        body: Any = None
+        if isinstance(row, dict) and row.get("type"):
+            body = row
+            kind = "event"
+        elif isinstance(row, list) and len(row) >= 3 and row[1] == "event" and isinstance(row[2], dict):
+            kind, body = "event", row[2]
+        elif isinstance(row, list) and len(row) >= 2 and isinstance(row[0], str) and row[0] in ev_types:
+            # compactHistory format: [type, label, from, to, stage, playId, details]
+            details = row[6] if len(row) > 6 and isinstance(row[6], dict) else {}
+            body = {
+                "type": row[0],
+                "label": row[1],
+                "from": row[2] if len(row) > 2 else None,
+                "to": row[3] if len(row) > 3 else None,
+                "stage": row[4] if len(row) > 4 and row[4] is not None else "none",
+                "amount": details.get("amount", 0),
+            }
+            kind = "event"
+        else:
+            continue
+        if kind == "event" and isinstance(body, dict):
+            pub_events.append(body)
+            if body.get("type") == "card":
+                lbl = str(body.get("label", ""))
+                if lbl == "桃": d_peach += 1
+                elif lbl == "闪": d_dodge += 1
+                elif lbl in ("杀", "火杀", "雷杀"): d_slash += 1
+                elif lbl == "无懈可击": d_null += 1
+                elif lbl in ("南蛮入侵", "万箭齐发"): d_aoe += 1
+                elif lbl in ("顺手牵羊", "过河拆桥"): d_ctrl += 1
+                elif lbl in ("乐不思蜀", "兵粮寸断"): d_ind += 1
+                elif lbl == "无中生有": d_draw2 += 1
+    gf[0, 28] = _clamp01(d_peach / 8.0)
+    gf[0, 29] = _clamp01(d_dodge / 15.0)
+    gf[0, 30] = _clamp01(d_slash / 30.0)
+    gf[0, 31] = _clamp01(d_null / 4.0)
+    gf[0, 32] = _clamp01(d_aoe / 4.0)
+    gf[0, 33] = _clamp01(d_ctrl / 11.0)
+    gf[0, 34] = _clamp01(d_ind / 3.0)
+    gf[0, 35] = _clamp01(d_draw2 / (6.0 if is_kg else 4.0))
+    if is_kg:
+        gf[0, 36] = 1.0 if self_kg.get("headShown") else 0.0
+        gf[0, 37] = 1.0 if self_kg.get("deputyShown") else 0.0
+        gf[0, 38] = _clamp01((alive_count - 1) / 7.0)
+        gf[0, 39] = 1.0 if amb_risk else 0.0
+    else:
+        gf[0, 36] = 0.0
+        has_xbow = self_p.get("hero") == "张飞" or any(c.get("name") == "诸葛连弩" for c in _card_list(self_p.get("equip")))
+        gf[0, 37] = 1.0 if has_xbow else 0.0
+        gf[0, 38] = _clamp01((alive_count - 1) / 4.0)
+        gf[0, 39] = lord_hp_ratio
+
+    # Compute seat distances & attack range
+    my_range = 1
+    for eq in _card_list(self_p.get("equip")):
+        r_val = card_meta_range.get(eq.get("name", ""))
+        if r_val:
+            my_range = int(r_val)
+
+    def _has_skill(p_obj: dict[str, Any], sname: str) -> bool:
+        for s in (p_obj.get("skills") or []):
+            if isinstance(s, dict) and s.get("name") == sname:
+                return True
+            if isinstance(s, str) and s == sname:
+                return True
+        return False
+
+    def seat_dist(to_abs: int) -> int:
+        if to_abs == seat or seat not in alive_list or to_abs not in alive_list:
+            return 0
+        idx_from = alive_list.index(seat)
+        idx_to = alive_list.index(to_abs)
+        diff = (idx_to - idx_from) % len(alive_list)
+        d_val = min(diff, len(alive_list) - diff)
+        tp = players[to_abs]
+        if any(card_meta_type.get(c.get("name", "")) == "+1马" for c in _card_list(tp.get("equip"))):
+            d_val += 1
+        if any(card_meta_type.get(c.get("name", "")) == "-1马" for c in _card_list(self_p.get("equip"))):
+            d_val -= 1
+        if _has_skill(self_p, "马术"):
+            d_val -= 1
+        return max(1, d_val)
+
+    # 2. Seat features [1, 8, 9|10] & [1, 8, 16|20]
+    si = np.zeros((1, max_seats, v["seatIntDim"]), dtype=np.int64)
+    sf = np.zeros((1, max_seats, v["seatFloatDim"]), dtype=np.float32)
+    for rel in range(min(n, max_seats)):
+        abs_s = (seat + rel) % n
+        p = players[abs_s]
+        pk = p.get("kingdom") if isinstance(p.get("kingdom"), dict) else {}
+        pr = str(p.get("role") or "")
+        if is_kg:
+            vis_head = str(pk.get("head") or "")
+            vis_dep = str(pk.get("deputy") or "")
+            vis_fac = ("野心家" if pr.startswith("野心家") else pr) if pr else (my_priv_fac if rel == 0 else "")
+            vis_fac_id = int(factions.get(vis_fac, 0))
+            si[0, rel, 0] = int(hero_to_id.get(vis_head, 0))
+            si[0, rel, 1] = vis_fac_id
+            si[0, rel, 2] = vis_fac_id
+            si[0, rel, 9] = int(hero_to_id.get(vis_dep, 0))
+        else:
+            si[0, rel, 0] = int(hero_to_id.get(str(p.get("hero", "")), 0))
+            si[0, rel, 1] = int(factions.get(str(p.get("faction", "")), 0))
+            r_idx = roles.get(pr)
+            si[0, rel, 2] = (r_idx + 1) if r_idx is not None else 0
+        for eq in _card_list(p.get("equip")):
+            cname = str(eq.get("name", ""))
+            ctype = card_meta_type.get(cname)
+            cid = int(card_to_id.get(cname, 0))
+            if ctype == "武器": si[0, rel, 3] = cid
+            elif ctype == "防具": si[0, rel, 4] = cid
+            elif ctype == "+1马": si[0, rel, 5] = cid
+            elif ctype == "-1马": si[0, rel, 6] = cid
+        judges = _card_list(p.get("judge"))
+        if len(judges) > 0:
+            si[0, rel, 7] = int(card_to_id.get(str(judges[0].get("name", "")), 0))
+        if len(judges) > 1:
+            si[0, rel, 8] = int(card_to_id.get(str(judges[1].get("name", "")), 0))
+
+        alive = bool(p.get("alive"))
+        hp = float(p.get("hp", 0))
+        max_hp = float(p.get("maxHp", 0))
+        d_val = seat_dist(abs_s) if alive and self_p.get("alive") and abs_s != seat else 0
+        sf[0, rel, 0] = 1.0
+        sf[0, rel, 1] = 1.0 if alive else 0.0
+        sf[0, rel, 2] = 1.0 if rel == 0 else 0.0
+        sf[0, rel, 3] = 1.0 if active_seat == abs_s else 0.0
+        sf[0, rel, 4] = _clamp01(hp / 5.0)
+        sf[0, rel, 5] = _clamp01(max_hp / 5.0)
+        sf[0, rel, 6] = _clamp01((max_hp - hp) / 5.0)
+        sf[0, rel, 7] = 1.0 if alive and max_hp > 0 and hp <= 1 else 0.0
+        sf[0, rel, 8] = _clamp01(float(p.get("handCount", 0)) / 10.0)
+        sf[0, rel, 9] = 1.0 if p.get("flipped") else 0.0
+        sf[0, rel, 10] = 1.0 if p.get("chained") else 0.0
+        sf[0, rel, 11] = 1.0 if p.get("silenced") else 0.0
+        sf[0, rel, 12] = _clamp01(d_val / 5.0) if alive and abs_s != seat else 0.0
+        sf[0, rel, 13] = 1.0 if alive and abs_s != seat and d_val <= my_range else 0.0
+        sf[0, rel, 14] = 1.0 if res and res.get("source") == abs_s else 0.0
+        sf[0, rel, 15] = 1.0 if res and res.get("currentTarget") == abs_s else 0.0
+        if is_kg and v["seatFloatDim"] >= 20:
+            sf[0, rel, 16] = 1.0 if pk.get("headShown") else 0.0
+            sf[0, rel, 17] = 1.0 if pk.get("deputyShown") else 0.0
+            is_ally = (rel == 0) or ((not i_am_amb) and bool(my_eff_side) and (not amb_risk) and pr == my_eff_side)
+            is_enemy = (rel != 0) and bool(pr) and (i_am_amb or pr.startswith("野心家") or (bool(my_eff_side) and pr != my_eff_side))
+            sf[0, rel, 18] = 1.0 if is_ally else 0.0
+            sf[0, rel, 19] = 1.0 if is_enemy else 0.0
+
+    # 3. Own hand [1, 16, 4]
+    hi = np.zeros((1, max_hand, v["handIntDim"]), dtype=np.int64)
+    my_hand = _card_list(self_p.get("hand"))
+    card_lookup: dict[int, dict[str, Any]] = {}
+    for i, c in enumerate(my_hand[:max_hand]):
+        cname = str(c.get("name", ""))
+        hi[0, i, 0] = int(card_to_id.get(cname, 0))
+        hi[0, i, 1] = int(card_types.get(card_meta_type.get(cname, "无"), 0))
+        hi[0, i, 2] = int(suits.get(str(c.get("suit", "")), 0))
+        hi[0, i, 3] = _parse_rank(c.get("rank", 0))
+    for c in my_hand:
+        if isinstance(c.get("id"), int):
+            card_lookup[c["id"]] = c
+    for p in players:
+        for z in ("equip", "judge"):
+            for c in _card_list(p.get(z)):
+                if isinstance(c.get("id"), int):
+                    card_lookup[c["id"]] = c
+
+    # 4. Recent public events [1, 48, 6]
+    ei = np.zeros((1, max_events, v["eventIntDim"]), dtype=np.int64)
+    recent = pub_events[-max_events:]
+    for i, ev in enumerate(recent):
+        ei[0, i, 0] = int(ev_types.get(str(ev.get("type", "")), 0))
+        ei[0, i, 1] = rel_seat(ev.get("from"))
+        ei[0, i, 2] = rel_seat(ev.get("to"))
+        ei[0, i, 3] = lookup_sym(str(ev.get("label", "")))
+        ei[0, i, 4] = int(ev_stages.get(str(ev.get("stage", "none")), 0))
+        ei[0, i, 5] = max(0, min(5, int(ev.get("amount") or 0)))
+
+    # 5. Legal options [1, 32, 7] & [1, 32, 4]
+    oi = np.zeros((1, max_options, v["optIntDim"]), dtype=np.int64)
+    of = np.zeros((1, max_options, v["optFloatDim"]), dtype=np.float32)
+    src_opts = options_override if options_override is not None else (decision.get("options") or [])
+    raw_opts: list[dict[str, Any]] = src_opts[:max_options]
+    option_ids = [str(o.get("id", "")) for o in raw_opts]
+    has_end = "end" in option_ids
+    p_names = [str(p.get("name", "")) for p in players]
+
+    valid_cnt = 0
+    for k, o in enumerate(raw_opts):
+        oid = option_ids[k]
+        lbl = str(o.get("label", ""))
+        prefix = oid.split(":", 1)[0]
+        inner_oid = oid
+        if is_kg and prefix == "kg":
+            parts = oid.split(":")
+            if len(parts) >= 3:
+                inner_oid = ":".join(parts[2:])
+        m_card = CARD_OPT_RE.match(inner_oid)
+        c_obj = card_lookup.get(int(m_card.group(1))) if m_card else None
+
+        target_abs = None
+        if isinstance(o.get("target"), dict) and isinstance(o["target"].get("seat"), int):
+            target_abs = o["target"]["seat"]
+        elif isinstance(o.get("targetSeat"), int):
+            target_abs = o["targetSeat"]
+        elif is_kg and prefix == "kgRange":
+            parts = oid.split(":")
+            if len(parts) >= 3 and parts[2].isdigit():
+                target_abs = int(parts[2])
+        if target_abs is None:
+            m_t = TARGET_SEAT_RE.match(inner_oid)
+            if m_t:
+                target_abs = int(m_t.group(1))
+            else:
+                m_tail = TAIL_NUM_RE.search(inner_oid)
+                if m_tail and inner_oid.startswith(("give:", "yiji:", "fanjian:", "lijian:")):
+                    idx_t = int(m_tail.group(1))
+                    if 0 <= idx_t < n:
+                        target_abs = idx_t
+                if target_abs is None:
+                    for pi, pn in enumerate(p_names):
+                        if pn and pn in lbl:
+                            target_abs = pi
+                            break
+
+        if prefix == "kgHero":
+            sym_id = lookup_sym(oid[7:])
+        elif prefix == "hero":
+            sym_id = lookup_sym(oid[5:])
+        elif inner_oid.startswith("skill:"):
+            sym_id = lookup_sym(inner_oid[6:])
+        elif c_obj:
+            sym_id = lookup_sym(str(c_obj.get("name", "")))
+        else:
+            sym_id = lookup_sym(re.split(r"[ ·：（(]", lbl)[0])
+
+        oi[0, k, 0] = int(prefixes.get(prefix, 0))
+        oi[0, k, 1] = int(card_to_id.get(str(c_obj.get("name", "")), 0)) if c_obj else 0
+        oi[0, k, 2] = int(suits.get(str(c_obj.get("suit", "")), 0)) if c_obj else 0
+        oi[0, k, 3] = _parse_rank(c_obj.get("rank", 0)) if c_obj else 0
+        oi[0, k, 4] = rel_seat(target_abs)
+        oi[0, k, 5] = sym_id
+        oi[0, k, 6] = prompt_type
+
+        blocked = has_end and oid != "end" and oid in guard["blocked"]
+        of[0, k, 0] = 0.0 if blocked else 1.0
+        if not blocked:
+            valid_cnt += 1
+        of[0, k, 1] = 1.0 if prefix in CONSERVATIVE_PREFIXES else 0.0
+        of[0, k, 2] = 1.0 if c_obj and c_obj.get("name") in AGGRESSIVE_CARDS else 0.0
+        of[0, k, 3] = 1.0 if c_obj and c_obj.get("name") in DEFENSIVE_CARDS else 0.0
+
+    if valid_cnt == 0 and raw_opts:
+        for k in range(len(raw_opts)):
+            of[0, k, 0] = 1.0
+
+    return {
+        "feed": {
+            "global_feats": gf,
+            "seat_ints": si,
+            "seat_floats": sf,
+            "hand_ints": hi,
+            "event_ints": ei,
+            "opt_ints": oi,
+            "opt_floats": of,
+        },
+        "optionIds": option_ids,
+        "hasEnd": has_end,
+        "guard": guard,
+        "targetSeats": [
+            (
+                o["target"]["seat"]
+                if isinstance(o.get("target"), dict) and isinstance(o["target"].get("seat"), int)
+                else (o["targetSeat"] if isinstance(o.get("targetSeat"), int) else (
+                    int(TARGET_SEAT_RE.match(option_ids[k]).group(1))
+                    if TARGET_SEAT_RE.match(option_ids[k])
+                    else None
+                ))
+            )
+            for k, o in enumerate(raw_opts)
+        ],
+        "isKg": is_kg,
+        "selfRole": self_role_str,
+        "myEffSide": my_eff_side,
+        "iAmAmb": i_am_amb,
+        "ambRisk": amb_risk,
+    }
+
+
+class DecideRequest(BaseModel):
+    optionIds: list[str]
+    globalFeats: list[float]
+    seatInts: list[int]
+    seatFloats: list[float]
+    handInts: list[int]
+    eventInts: list[int]
+    optInts: list[int]
+    optFloats: list[float]
+    temperature: float = 0.0
+
+
+@app.get("/")
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "version": "4.0.0",
+        "models": {
+            "standard": DEFAULT_ONNX.exists(),
+            "military8": MILITARY8_ONNX.exists(),
+            "kingdoms": KINGDOMS_ONNX.exists(),
+        },
+        "online_learning": _online_learner.stats(),
+        "model_exists": DEFAULT_ONNX.exists(),
+        "model_path": str(DEFAULT_ONNX),
+    }
+
+
+@app.get("/online/stats")
+def online_stats() -> dict[str, Any]:
+    return _online_learner.stats()
+
+
+@app.post("/online/flush/{route_key}")
+def online_flush(route_key: str) -> dict[str, Any]:
+    return _online_learner.force_flush_and_update(route_key)
+
+
+@app.post("/admin/reload/{route_key}")
+def admin_reload(route_key: str) -> dict[str, Any]:
+    """Zero-downtime ONNX reload from disk (no process restart, zero 502s)."""
+    with _sess_lock:
+        _sessions.pop(route_key, None)
+    sess, _, _ = get_runtime(route_key)
+    return {"ok": True, "reloaded": route_key, "inputs": [i.name for i in sess.get_inputs()]}
+
+
+def _decide_from_table_and_decision(
+    table: dict[str, Any],
+    decision: dict[str, Any],
+    correction: Any = None,
+) -> tuple[str, str]:
+    """Shared 3-mode auto-routed pure-RL inference + diverse drafting + live online learning."""
+    raw_options = decision.get("options") or []
+    mode_str = str(table.get("mode", ""))
+    n_players = len(table.get("players") or [])
+    if mode_str == "kingdoms" and KINGDOMS_ONNX.exists() and KINGDOMS_MAPS.exists():
+        route_key = "kingdoms"
+    elif (mode_str == "military8" or n_players >= 6) and MILITARY8_ONNX.exists():
+        route_key = "military8"
+    else:
+        route_key = "standard"
+
+    try:
+        sess, v_spec, maps = get_runtime(route_key)
+        max_opts = int(v_spec["maxOptions"])
+        is_hero_draft = len(raw_options) > 1 and all(
+            str(o.get("id", "")).startswith(("hero:", "kgHero:")) for o in raw_options[:4]
+        )
+
+        if is_hero_draft:
+            chunks = [raw_options[s : s + max_opts] for s in range(0, len(raw_options), max_opts)]
+            encs = [_encode_from_openai_payload(table, decision, maps, options_override=ch) for ch in chunks]
+            all_ids: list[str] = []
+            all_logits: list[float] = []
+            if len(encs) == 1:
+                logits, _ = sess.run(None, encs[0]["feed"])
+                c_ids = encs[0]["optionIds"]
+                all_ids.extend(c_ids)
+                all_logits.extend(logits[0, : len(c_ids)].astype(np.float64).tolist())
+            else:
+                try:
+                    batched_feed = {
+                        k: np.concatenate([e["feed"][k] for e in encs], axis=0)
+                        for k in encs[0]["feed"]
+                    }
+                    logits, _ = sess.run(None, batched_feed)
+                    for ci, e in enumerate(encs):
+                        c_ids = e["optionIds"]
+                        all_ids.extend(c_ids)
+                        all_logits.extend(logits[ci, : len(c_ids)].astype(np.float64).tolist())
+                except Exception:
+                    for e in encs:
+                        logits, _ = sess.run(None, e["feed"])
+                        c_ids = e["optionIds"]
+                        all_ids.extend(c_ids)
+                        all_logits.extend(logits[0, : len(c_ids)].astype(np.float64).tolist())
+
+            scores = np.asarray(all_logits, dtype=np.float64)
+            std = float(np.std(scores))
+            if std > 1e-6:
+                scores = (scores - float(np.mean(scores))) / std
+            if len(all_ids) > 12:
+                top_k = min(45, len(all_ids))
+                temp = 1.15
+            else:
+                top_k = min(3, len(all_ids))
+                temp = 0.45
+            top_idx = np.argsort(scores)[-top_k:]
+            top_scores = scores[top_idx] / temp
+            top_scores -= np.max(top_scores)
+            probs = np.exp(top_scores)
+            probs /= np.sum(probs)
+            chosen_idx = int(np.random.choice(top_idx, p=probs))
+            choice = all_ids[chosen_idx]
+        else:
+            enc = _encode_from_openai_payload(table, decision, maps)
+            option_ids: list[str] = enc["optionIds"]
+            if len(option_ids) == 1:
+                choice = option_ids[0]
+                idx = 0
+                old_logp = 0.0
+            else:
+                logits, _ = sess.run(None, enc["feed"])
+                valid_logits = logits[0, : len(option_ids)].astype(np.float64)
+                idx = int(np.argmax(valid_logits))
+                choice = option_ids[idx]
+                shifted = valid_logits - float(np.max(valid_logits))
+                log_z = float(np.log(np.sum(np.exp(shifted))))
+                old_logp = float(shifted[idx] - log_z)
+
+            guard = enc["guard"]
+            was_loop_abort = False
+            if enc["hasEnd"]:
+                if choice != "end":
+                    cnt = guard["play_counts"].get(choice, 0) + 1
+                    guard["play_counts"][choice] = cnt
+                    guard["last_play"] = choice
+                    if cnt >= 2:
+                        guard["blocked"].add(choice)
+                        was_loop_abort = True
+                else:
+                    guard["last_play"] = None
+            elif choice in ("cancel", "pass", "done") and guard["last_play"]:
+                guard["blocked"].add(guard["last_play"])
+                guard["last_play"] = None
+                was_loop_abort = True
+
+            seat_num = int(decision.get("seat", table.get("yourSeat", 0)))
+            if len(option_ids) > 1:
+                _online_learner.record_decision(
+                    route_key=route_key,
+                    seat=seat_num,
+                    table=table,
+                    feed=enc["feed"],
+                    action_idx=idx,
+                    old_logp=old_logp,
+                    choice_id=choice,
+                    is_draft=False,
+                    was_correction=bool(correction),
+                )
+            if was_loop_abort:
+                _online_learner.record_loop_penalty(route_key, seat_num, penalty=-0.30)
+    except Exception as exc:
+        print(f"[OpenAI/ONNX] fallback due to error: {exc!r}\n{traceback.format_exc()}", flush=True)
+        choice = str(raw_options[0].get("id", ""))
+    return route_key, choice
+
+
+@app.post("/decide")
+async def decide(request: Request) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    body = await request.json()
+    # Modern structured path used by Go backend localrl (3-mode routing + 139-hero draft + online learning)
+    if isinstance(body.get("table"), dict) and isinstance(body.get("decision"), dict):
+        route_key, choice = _decide_from_table_and_decision(body["table"], body["decision"], body.get("correction"))
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        print(f"[LocalRL:{route_key}] seat={body['decision'].get('seat')} prompt={str(body['decision'].get('prompt',''))[:20]} -> {choice} ({ms}ms)", flush=True)
+        return {"choice": choice, "route": route_key, "latencyMs": ms}
+
+    # Legacy raw-tensor path
+    req = DecideRequest(**body)
+    sess, v, _ = get_runtime()
+    feed = {
+        "global_feats": np.asarray(req.globalFeats, dtype=np.float32).reshape(1, v["globalDim"]),
+        "seat_ints": np.asarray(req.seatInts, dtype=np.int64).reshape(1, v["maxSeats"], v["seatIntDim"]),
+        "seat_floats": np.asarray(req.seatFloats, dtype=np.float32).reshape(1, v["maxSeats"], v["seatFloatDim"]),
+        "hand_ints": np.asarray(req.handInts, dtype=np.int64).reshape(1, v["maxHand"], v["handIntDim"]),
+        "event_ints": np.asarray(req.eventInts, dtype=np.int64).reshape(1, v["maxEvents"], v["eventIntDim"]),
+        "opt_ints": np.asarray(req.optInts, dtype=np.int64).reshape(1, v["maxOptions"], v["optIntDim"]),
+        "opt_floats": np.asarray(req.optFloats, dtype=np.float32).reshape(1, v["maxOptions"], v["optFloatDim"]),
+    }
+    logits, role_probs = sess.run(None, feed)
+    n_opts = len(req.optionIds)
+    valid_logits = logits[0, :n_opts].astype(np.float64)
+    shifted = valid_logits - np.max(valid_logits)
+    probs = np.exp(shifted) / np.sum(np.exp(shifted))
+
+    if req.temperature > 1e-4:
+        scaled = valid_logits / req.temperature
+        scaled -= np.max(scaled)
+        p = np.exp(scaled) / np.sum(np.exp(scaled))
+        idx = int(np.random.choice(n_opts, p=p))
+    else:
+        idx = int(np.argmax(valid_logits))
+
+    return {
+        "choice": req.optionIds[idx],
+        "optionIndex": idx,
+        "confidence": round(float(probs[idx]), 4),
+        "roleBeliefs": np.round(role_probs[0], 4).tolist(),
+        "latencyMs": round((time.perf_counter() - t0) * 1000, 2),
+    }
+
+
+@app.post("/v1/chat/completions")
+@app.post("/chat/completions")
+async def openai_chat_completions(request: Request) -> dict[str, Any]:
+    """
+    OpenAI-compatible endpoint for direct integration with the deployed online Sanguosha
+    (https://mo-zhen-sanguosha-friends.frankcarp16.chatgpt.site) via Custom Provider!
+    """
+    t0 = time.perf_counter()
+    body = await request.json()
+    messages = body.get("messages") or []
+    user_text = ""
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            user_text = str(m.get("content", ""))
+            break
+
+    try:
+        payload = json.loads(user_text)
+    except Exception:
+        payload = {}
+
+    # Public table chat request (no decision.options) -> reply silently so chat never errors
+    decision = payload.get("decision")
+    table = payload.get("table")
+    if not isinstance(decision, dict) or not isinstance(table, dict) or not decision.get("options"):
+        reply_content = json.dumps({"speak": False}, ensure_ascii=False)
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": body.get("model", "ink-rl-v2"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_content}, "finish_reason": "stop"}],
+        }
+
+    global _schema_logged
+    if not _schema_logged:
+        _schema_logged = True
+        p0 = (table.get("players") or [{}])[0] if isinstance(table.get("players"), list) and table.get("players") else {}
+        print(
+            f"[OpenAI/ONNX] live schema: table_keys={list(table.keys())} "
+            f"history_type={type(table.get('history')).__name__} "
+            f"p0_keys={list(p0.keys()) if isinstance(p0, dict) else type(p0).__name__}",
+            flush=True,
+        )
+
+    route_key, choice = _decide_from_table_and_decision(table, decision, payload.get("correction"))
+    content = json.dumps({"choice": choice}, ensure_ascii=False)
+    ms = round((time.perf_counter() - t0) * 1000, 2)
+    print(f"[OpenAI/ONNX:{route_key}] seat={decision.get('seat')} prompt={str(decision.get('prompt',''))[:20]} -> {choice} ({ms}ms)", flush=True)
+    return {
+        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": body.get("model", "ink-rl-v2"),
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+    }

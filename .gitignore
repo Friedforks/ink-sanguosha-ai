@@ -1,0 +1,35 @@
+# Python / virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node
+node_modules/
+
+# Raw binary training datasets (~4 GB)
+data/
+
+# TensorBoard event logs
+runs/
+
+# Local tunnel binary
+bin/
+
+# Heavy PyTorch training checkpoints & rolling online backups
+checkpoints/*.pt
+checkpoints/*.base.onnx
+checkpoints/*.tmp.onnx
+checkpoints/v2/
+checkpoints/military8/
+checkpoints/military8_v2/
+checkpoints/kingdoms/
+checkpoints/kingdoms_v2/
+
+# Local environment & temporary logs
+.env*
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

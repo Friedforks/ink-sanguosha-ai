@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import onnxruntime as ort
+import torch
+
+from model import ActorOnnxWrapper, InkTransformerNet
+
+ROOT = Path(__file__).resolve().parents[2]
+AI_DIR = Path(__file__).resolve().parents[1]
+
+
+def fetch_vocab() -> dict:
+    loader_uri = (ROOT / "ink-sanguosha" / "node_modules" / "tsx" / "dist" / "loader.mjs").as_uri()
+    vocab_uri = (AI_DIR / "ts" / "vocab.ts").as_uri()
+    cmd = [
+        "node",
+        "--import",
+        loader_uri,
+        "-e",
+        f"import {{VOCAB_SPEC}} from '{vocab_uri}'; console.log(JSON.stringify(VOCAB_SPEC));",
+    ]
+    out = subprocess.check_output(cmd, text=True, cwd=str(ROOT))
+    return json.loads(out.strip())
+
+
+def main() -> None:
+    vocab = fetch_vocab()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Testing InkTransformerNet on {device} ...")
+
+    net = InkTransformerNet(vocab).to(device)
+    n_params = sum(p.numel() for p in net.parameters())
+    print(f"Total parameters: {n_params:,}")
+
+    B = 8
+    g_f = torch.randn(B, vocab["globalDim"], device=device)
+    s_i = torch.zeros(B, vocab["maxSeats"], vocab["seatIntDim"], dtype=torch.long, device=device)
+    s_f = torch.zeros(B, vocab["maxSeats"], vocab["seatFloatDim"], device=device)
+    s_f[:, :5, 0] = 1.0  # 5 seats exist
+    h_i = torch.zeros(B, vocab["maxHand"], vocab["handIntDim"], dtype=torch.long, device=device)
+    h_i[:, :4, 0] = 1
+    e_i = torch.zeros(B, vocab["maxEvents"], vocab["eventIntDim"], dtype=torch.long, device=device)
+    e_i[:, :6, 0] = 2
+    o_i = torch.zeros(B, vocab["maxOptions"], vocab["optIntDim"], dtype=torch.long, device=device)
+    o_i[:, :, 4] = vocab["maxSeats"]
+    o_f = torch.zeros(B, vocab["maxOptions"], vocab["optFloatDim"], device=device)
+    o_f[:, :5, 0] = 1.0  # 5 legal options
+    omni = torch.randn(B, vocab["maxSeats"], vocab["omniSeatFloatDim"], device=device)
+
+    out = net(g_f, s_i, s_f, h_i, e_i, o_i, o_f, omni)
+    assert out["logits"].shape == (B, vocab["maxOptions"])
+    assert out["role_logits"].shape == (B, vocab["maxSeats"], 4)
+    assert out["value"].shape == (B,)
+    assert torch.all(out["logits"][:, 5:] < -1e8), "Invalid options must be masked!"
+
+    # Backward gradient sanity check
+    loss = out["logits"][:, :5].mean() + out["role_logits"].mean() + out["value"].mean()
+    loss.backward()
+    grads = sum(1 for p in net.parameters() if p.grad is not None and torch.isfinite(p.grad).all())
+    assert grads == sum(1 for _ in net.parameters()), "All parameters should receive finite gradients"
+
+    # ONNX export & numerical equivalence check
+    net.eval().cpu()
+    wrapper = ActorOnnxWrapper(net).eval()
+    inputs = (g_f.cpu(), s_i.cpu(), s_f.cpu(), h_i.cpu(), e_i.cpu(), o_i.cpu(), o_f.cpu())
+    with torch.no_grad():
+        pt_logits, pt_belief = wrapper(*inputs)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        onnx_path = Path(tmp) / "test_actor.onnx"
+        torch.onnx.export(
+            wrapper,
+            inputs,
+            str(onnx_path),
+            input_names=["global_feats", "seat_ints", "seat_floats", "hand_ints", "event_ints", "opt_ints", "opt_floats"],
+            output_names=["logits", "role_probs"],
+            dynamic_axes={name: {0: "batch"} for name in ["global_feats", "seat_ints", "seat_floats", "hand_ints", "event_ints", "opt_ints", "opt_floats", "logits", "role_probs"]},
+            opset_version=17,
+            dynamo=False,
+        )
+        sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+        ort_logits, ort_belief = sess.run(
+            None,
+            {
+                "global_feats": inputs[0].numpy(),
+                "seat_ints": inputs[1].numpy(),
+                "seat_floats": inputs[2].numpy(),
+                "hand_ints": inputs[3].numpy(),
+                "event_ints": inputs[4].numpy(),
+                "opt_ints": inputs[5].numpy(),
+                "opt_floats": inputs[6].numpy(),
+            },
+        )
+        max_diff_l = float(np.max(np.abs(pt_logits.numpy()[:, :5] - ort_logits[:, :5])))
+        max_diff_b = float(np.max(np.abs(pt_belief.numpy() - ort_belief)))
+        print(f"ONNX export OK! max_diff logits={max_diff_l:.2e}, belief={max_diff_b:.2e}")
+        assert max_diff_l < 1e-4 and max_diff_b < 1e-4
+
+    print("ALL MODEL TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()
