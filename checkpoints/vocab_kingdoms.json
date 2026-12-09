@@ -9,7 +9,7 @@
   "handIntDim": 4,
   "eventIntDim": 6,
   "optIntDim": 7,
-  "optFloatDim": 4,
+  "optFloatDim": 8,
   "omniSeatFloatDim": 12,
   "numHeroes": 61,
   "numCards": 50,
@@ -20,6 +20,6 @@
   "numCardTypes": 8,
   "numEventTypes": 11,
   "numEventStages": 8,
-  "numPrefixes": 36,
+  "numPrefixes": 40,
   "numPrompts": 19
 }

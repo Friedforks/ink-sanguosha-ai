@@ -161,9 +161,8 @@ class TestServerAndOnlineLearner(unittest.TestCase):
         self.assertEqual(status, 200)
         body = json.loads(raw)
         self.assertEqual(body["status"], "ok")
-        self.assertIn("standard", body["models"])
-        self.assertIn("military8", body["models"])
-        self.assertIn("kingdoms", body["models"])
+        for key in ("standard", "identity", "military8", "kingdoms", "duel1v1", "team2v2", "team3v3"):
+            self.assertIn(key, body["models"])
 
         # Preflight CORS check for local Go UI & trycloudflare origin
         for origin in ["http://127.0.0.1:3188", "https://demo-room.trycloudflare.com"]:
@@ -180,15 +179,22 @@ class TestServerAndOnlineLearner(unittest.TestCase):
             self.assertEqual(hdrs.get("access-control-allow-origin"), origin)
 
     def test_three_mode_routing_and_compact_decoding(self) -> None:
-        # 1. Standard 5p (both full and compactProjectedTurn formats)
+        # 1. Identity 5p (both full and compactProjectedTurn formats)
         for compact in (False, True):
             payload = _make_standard_payload(compact=compact)
             st, _, raw = _asgi_request("POST", "/decide", json_body=payload)
             self.assertEqual(st, 200)
             data = json.loads(raw)
-            self.assertEqual(data["route"], "standard")
+            self.assertEqual(data["route"], "identity")
             self.assertIn(data["choice"], [o["id"] for o in payload["decision"]["options"]])
             self.assertGreaterEqual(float(data["latencyMs"]), 0.0)
+
+        # 1b. Standard 5p encoding + routing
+        p_std = _make_standard_payload(compact=True)
+        p_std["table"]["mode"] = "standard"
+        st_s, _, raw_s = _asgi_request("POST", "/decide", json_body=p_std)
+        self.assertEqual(st_s, 200)
+        self.assertIn(json.loads(raw_s)["route"], ("standard", "identity"))
 
         # 2. Military8 8p
         p8 = _make_standard_payload(compact=True)
@@ -333,21 +339,22 @@ class TestServerAndOnlineLearner(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            st = learner.routes["standard"]
+            st = learner.routes["identity"]
             st.online_ckpt = tmp_dir / "online_latest.pt"
             st.onnx_path = tmp_dir / "ink_policy.onnx"
 
             payload = _make_standard_payload(compact=False)
-            _, _, std_maps = srv.get_runtime("standard")
+            sess, _, std_maps = srv.get_runtime("identity")
             enc = srv._encode_from_openai_payload(payload["table"], payload["decision"], std_maps)
-            feed, opt_ids = enc["feed"], enc["optionIds"]
+            feed = srv._fit_feed_to_session(enc["feed"], sess)
+            opt_ids = enc["optionIds"]
             learner.enabled = True
             for step in range(20):
                 t = json.loads(json.dumps(payload["table"]))
                 t["round"] = 2 + step
                 t["players"][0]["hp"] = max(1, 5 - (step % 4))
                 learner.record_decision(
-                    route_key="standard",
+                    route_key="identity",
                     seat=1,
                     table=t,
                     feed=feed,
@@ -356,14 +363,61 @@ class TestServerAndOnlineLearner(unittest.TestCase):
                     choice_id=opt_ids[0],
                     is_draft=False,
                 )
-            res = learner.force_flush_and_update("standard")
+            res = learner.force_flush_and_update("identity")
             self.assertTrue(res.get("ok"), f"force_flush_and_update failed: {res}")
             self.assertEqual(st.last_error, "")
             self.assertGreaterEqual(st.updates_applied, 1)
             self.assertTrue(st.onnx_path.exists())
-            self.assertIn("standard", swapped)
+            self.assertIn("identity", swapped)
             self.assertTrue(np.isfinite(st.last_kl))
             self.assertTrue(np.isfinite(st.last_loss))
+
+    def test_competitive_encoding_and_routes(self) -> None:
+        comp_maps = json.loads(srv.COMP_MAPS.read_text(encoding="utf-8"))
+        for mode_name, n_seats in (("duel1v1", 2), ("team2v2", 4), ("team3v3", 6)):
+            players = []
+            for i in range(n_seats):
+                side = "暖色" if (
+                    (mode_name == "duel1v1" and i == 0)
+                    or (mode_name == "team2v2" and i in (0, 3))
+                    or (mode_name == "team3v3" and i < 3)
+                ) else "冷色"
+                players.append({
+                    "seat": i, "name": f"C{i}", "hero": "马超" if i == 0 else "张辽",
+                    "faction": "蜀" if i == 0 else "魏", "hp": 4, "maxHp": 4, "alive": True,
+                    "role": side, "handCount": 4, "equip": [], "judge": [],
+                    "hand": (
+                        [{"id": 10 + i, "name": "杀", "suit": "黑桃", "rank": 7},
+                         {"id": 20 + i, "name": "桃", "suit": "红桃", "rank": 3}]
+                        if (i == 0 or (mode_name != "duel1v1" and side == "暖色"))
+                        else []
+                    ),
+                })
+            tbl = {
+                "mode": mode_name, "ruleset": "standard", "phase": "出牌阶段",
+                "round": 1, "active": 0, "deckCount": 80, "discardCount": 4,
+                "players": players,
+                "competition": {
+                    "version": 1, "first": 0, "acted": [0],
+                    "rosters": [{"remaining": 2 if mode_name == "duel1v1" else 0} for _ in range(n_seats)],
+                },
+            }
+            dec = {
+                "id": "comp-1", "seat": 0, "prompt": "出牌阶段 · 选择要使用的牌",
+                "options": [
+                    {"id": "card:10", "label": "使用 杀 (♠7)"},
+                    {"id": "end", "label": "结束出牌阶段"},
+                ],
+            }
+            enc = srv._encode_from_openai_payload(tbl, dec, comp_maps)
+            feed = enc["feed"]
+            self.assertEqual(feed["seat_floats"].shape, (1, 8, 24))
+            self.assertEqual(feed["opt_floats"].shape, (1, 32, 8))
+            self.assertEqual(feed["global_feats"][0, 13], 1.0)
+            st, _, raw = _asgi_request("POST", "/decide", json_body={"table": tbl, "decision": dec})
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertIn(body["choice"], ("card:10", "end"))
 
 
 if __name__ == "__main__":

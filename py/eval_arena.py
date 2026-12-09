@@ -30,6 +30,12 @@ def evaluate_checkpoint(
     if opponent == "self":
         seat_policies = ["rl"] * num_players
         randomize = False
+    elif mode == "team2v2":
+        seat_policies = ["rl", opponent, opponent, "rl"]
+        randomize = True
+    elif mode == "team3v3":
+        seat_policies = ["rl", "rl", "rl", opponent, opponent, opponent]
+        randomize = True
     else:
         seat_policies = ["rl"] + [opponent] * (num_players - 1)
         randomize = True
@@ -106,6 +112,13 @@ def evaluate_checkpoint(
         pool.close()
 
     dt = time.perf_counter() - t0
+    role_labels = (
+        ["魏", "蜀", "吴", "群", "野心家"]
+        if mode == "kingdoms"
+        else ["暖色", "冷色"]
+        if mode in ("duel1v1", "team2v2", "team3v3")
+        else ["主公", "忠臣", "反贼", "内奸"]
+    )
     return {
         "opponent": opponent,
         "games": games,
@@ -116,7 +129,7 @@ def evaluate_checkpoint(
         "hidden_role_acc": round(hid_correct / max(1, hid_total), 4),
         "by_role": {
             r: f"{role_wins[r]}/{role_games[r]} ({role_wins[r]/max(1,role_games[r])*100:.1f}%)"
-            for r in (["魏", "蜀", "吴", "群", "野心家"] if mode == "kingdoms" else ["主公", "忠臣", "反贼", "内奸"])
+            for r in role_labels
             if role_games[r] > 0
         },
         "winner_dist": dict(winner_dist),
@@ -134,7 +147,8 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     state = torch.load(args.ckpt, map_location=device, weights_only=False)
-    arch = state.get("arch", {"d_model": 192, "nhead": 6, "num_layers": 3})
+    arch = dict(state.get("arch", {"d_model": 192, "nhead": 6, "num_layers": 3}))
+    arch.setdefault("cand_attn", False)
     net = InkTransformerNet(state["vocab"], **arch).to(device)
     net.load_state_dict(state["model"])
 

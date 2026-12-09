@@ -8,13 +8,26 @@ import torch.nn.functional as F
 class InkTransformerNet(nn.Module):
     """
     Seat-Aware Transformer + Event Chronology GRU + Role-Belief Auxiliary Head
-    + Candidate-Conditioned Action Scorer + Asymmetric Centralized Critic (CTDE).
+    + Candidate Cross-Attention Action Scorer (v3) + Asymmetric Centralized Critic (CTDE).
     """
 
-    def __init__(self, vocab: dict, d_model: int = 256, nhead: int = 8, num_layers: int = 4):
+    def __init__(
+        self,
+        vocab: dict,
+        d_model: int = 256,
+        nhead: int = 8,
+        num_layers: int = 4,
+        cand_attn: bool = True,
+    ):
         super().__init__()
         self.vocab = vocab
-        self.arch = {"d_model": d_model, "nhead": nhead, "num_layers": num_layers}
+        self.cand_attn_enabled = cand_attn
+        self.arch = {
+            "d_model": d_model,
+            "nhead": nhead,
+            "num_layers": num_layers,
+            "cand_attn": cand_attn,
+        }
         self.d_model = d_model
         self.max_seats = int(vocab["maxSeats"])
         self.max_hand = int(vocab["maxHand"])
@@ -90,17 +103,38 @@ class InkTransformerNet(nn.Module):
         )
 
         # 6. Candidate-Conditioned Action Scorer
-        # prefix(24) + card(32) + suit(8) + rank(1) + symbol(32) + prompt(24) + opt_floats(4)
-        # + global_h(d_model) + target_seat_h(d_model) + target_belief(4) + self_seat_h(d_model)
-        cand_in_dim = 24 + 32 + 8 + 1 + 32 + 24 + int(vocab["optFloatDim"]) + d_model * 3 + 4
-        self.cand_scorer = nn.Sequential(
-            nn.Linear(cand_in_dim, d_model),
-            nn.LayerNorm(d_model),
-            nn.GELU(),
-            nn.Linear(d_model, d_model // 2),
-            nn.GELU(),
-            nn.Linear(d_model // 2, 1),
-        )
+        # v3 adds hand_ctx (+d_model) + Masked Transformer Cross-Attention across legal options.
+        cand_ctx_mult = 4 if cand_attn else 3
+        cand_in_dim = 24 + 32 + 8 + 1 + 32 + 24 + int(vocab["optFloatDim"]) + d_model * cand_ctx_mult + 4
+        if cand_attn:
+            self.cand_in_proj = nn.Sequential(
+                nn.Linear(cand_in_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+            )
+            self.cand_attn = nn.TransformerEncoderLayer(
+                d_model=d_model,
+                nhead=nhead,
+                dim_feedforward=d_model * 2,
+                dropout=0.0,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.cand_out = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.GELU(),
+                nn.Linear(d_model // 2, 1),
+            )
+        else:
+            self.cand_scorer = nn.Sequential(
+                nn.Linear(cand_in_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                nn.Linear(d_model, d_model // 2),
+                nn.GELU(),
+                nn.Linear(d_model // 2, 1),
+            )
 
         # 7. Asymmetric Centralized Critic (training only; receives privileged omni_seat_floats)
         omni_dim = int(vocab["omniSeatFloatDim"])
@@ -238,24 +272,34 @@ class InkTransformerNet(nn.Module):
             role_p_ext, 1, t_idx.unsqueeze(-1).expand(-1, -1, 4)
         )  # [B, 32, 4]
 
-        opt_x = torch.cat(
-            [
-                self.prefix_emb(opt_ints[:, :, 0].clamp(0, self.vocab["numPrefixes"])),
-                self.card_emb(opt_ints[:, :, 1].clamp(0, self.vocab["numCards"])),
-                self.suit_emb(opt_ints[:, :, 2].clamp(0, self.vocab["numSuits"])),
-                (opt_ints[:, :, 3].float() / 13.0).unsqueeze(-1),
-                self.symbol_emb(opt_ints[:, :, 5].clamp(0, self.vocab["numSymbols"])),
-                self.prompt_emb(opt_ints[:, :, 6].clamp(0, self.vocab["numPrompts"])),
-                opt_floats,
-                global_h.unsqueeze(1).expand(-1, self.max_options, -1),
-                self_h.unsqueeze(1).expand(-1, self.max_options, -1),
-                t_seat_h,
-                t_belief,
-            ],
-            dim=-1,
-        )
-        raw_logits = self.cand_scorer(opt_x).squeeze(-1).float()  # [B, 32]
+        opt_parts = [
+            self.prefix_emb(opt_ints[:, :, 0].clamp(0, self.vocab["numPrefixes"])),
+            self.card_emb(opt_ints[:, :, 1].clamp(0, self.vocab["numCards"])),
+            self.suit_emb(opt_ints[:, :, 2].clamp(0, self.vocab["numSuits"])),
+            (opt_ints[:, :, 3].float() / 13.0).unsqueeze(-1),
+            self.symbol_emb(opt_ints[:, :, 5].clamp(0, self.vocab["numSymbols"])),
+            self.prompt_emb(opt_ints[:, :, 6].clamp(0, self.vocab["numPrompts"])),
+            opt_floats,
+            global_h.unsqueeze(1).expand(-1, self.max_options, -1),
+            self_h.unsqueeze(1).expand(-1, self.max_options, -1),
+        ]
+        if self.cand_attn_enabled:
+            opt_parts.append(hand_ctx.unsqueeze(1).expand(-1, self.max_options, -1))
+        opt_parts.extend([t_seat_h, t_belief])
+        opt_x = torch.cat(opt_parts, dim=-1)
+
         opt_valid = opt_floats[:, :, 0] > 0.5
+        if self.cand_attn_enabled:
+            cand_tok = self.cand_in_proj(opt_x) * opt_valid.unsqueeze(-1).to(opt_x.dtype)
+            # Keep slot 0 unmasked in attention so all-pad dummy ONNX calls never produce NaN softmax.
+            attn_valid = torch.cat(
+                [torch.ones((B, 1), dtype=torch.bool, device=device), opt_valid[:, 1:]],
+                dim=1,
+            )
+            cand_h = self.cand_attn(cand_tok, src_key_padding_mask=~attn_valid)
+            raw_logits = self.cand_out(cand_h).squeeze(-1).float()
+        else:
+            raw_logits = self.cand_scorer(opt_x).squeeze(-1).float()  # [B, 32]
         logits = raw_logits.masked_fill(~opt_valid, -1e9)
 
         return logits, role_logits, global_h, seat_h

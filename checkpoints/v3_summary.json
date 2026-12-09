@@ -1,0 +1,86 @@
+{
+  "duel1v1": {
+    "mode": "duel1v1",
+    "players": 2,
+    "ruleset": "standard",
+    "onnx": "ink_policy_duel1v1.onnx",
+    "vocab": "vocab_competitive.json",
+    "vs_heuristic": 0.52,
+    "vs_random": 1.0,
+    "updates": 160,
+    "elapsed_min": 0.06,
+    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy_duel1v1.onnx (13.31 MB) | max_diff=3.44e-01 rel=7.89e-07 prob=0.00e+00 | CPU b=1: 0.97ms | b=5(139-draft): 3.32ms"
+  },
+  "team2v2": {
+    "mode": "team2v2",
+    "players": 4,
+    "ruleset": "mixed",
+    "onnx": "ink_policy_team2v2.onnx",
+    "vocab": "vocab_competitive.json",
+    "vs_heuristic": 0.465,
+    "vs_random": 0.9933,
+    "updates": 120,
+    "elapsed_min": 20.84,
+    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy_team2v2.onnx (13.31 MB) | max_diff=6.65e-06 rel=6.65e-06 prob=0.00e+00 | CPU b=1: 1.19ms | b=5(139-draft): 3.51ms"
+  },
+  "team3v3": {
+    "mode": "team3v3",
+    "players": 6,
+    "ruleset": "mixed",
+    "onnx": "ink_policy_team3v3.onnx",
+    "vocab": "vocab_competitive.json",
+    "vs_heuristic": 0.57,
+    "vs_random": 0.9933,
+    "updates": 40,
+    "elapsed_min": 20.42,
+    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy_team3v3.onnx (13.31 MB) | max_diff=0.00e+00 rel=0.00e+00 prob=0.00e+00 | CPU b=1: 0.93ms | b=5(139-draft): 3.57ms"
+  },
+  "kingdoms": {
+    "mode": "kingdoms",
+    "players": 6,
+    "ruleset": "standard",
+    "onnx": "ink_policy_kingdoms.onnx",
+    "vocab": "vocab_kingdoms.json",
+    "vs_heuristic": 0.38,
+    "vs_random": 0.7933,
+    "updates": 180,
+    "elapsed_min": 23.5,
+    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy_kingdoms.onnx (13.32 MB) | max_diff=1.31e-05 rel=3.73e-06 prob=0.00e+00 | CPU b=1: 1.22ms | b=5(139-draft): 3.60ms"
+  },
+  "standard": {
+    "mode": "standard",
+    "players": 5,
+    "ruleset": "standard",
+    "onnx": "ink_policy_standard.onnx",
+    "vocab": "vocab.json",
+    "vs_heuristic": 0.44,
+    "vs_random": 0.7933,
+    "updates": 160,
+    "elapsed_min": 23.07,
+    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy_standard.onnx (13.30 MB) | max_diff=1.43e-06 rel=2.02e-07 prob=0.00e+00 | CPU b=1: 1.26ms | b=5(139-draft): 3.33ms"
+  },
+  "identity": {
+    "mode": "identity",
+    "players": 5,
+    "ruleset": "mixed",
+    "onnx": "ink_policy.onnx",
+    "vocab": "vocab.json",
+    "vs_heuristic": 0.365,
+    "vs_random": 0.6933,
+    "updates": 180,
+    "elapsed_min": 24.93,
+    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy.onnx (13.30 MB) | max_diff=3.81e-06 rel=4.64e-07 prob=0.00e+00 | CPU b=1: 1.15ms | b=5(139-draft): 3.25ms"
+  },
+  "military8": {
+    "mode": "military8",
+    "players": 8,
+    "ruleset": "all",
+    "onnx": "ink_policy_military8.onnx",
+    "vocab": "vocab.json",
+    "vs_heuristic": 0.605,
+    "vs_random": 0.6067,
+    "updates": 70,
+    "elapsed_min": 23.72,
+    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy_military8.onnx (13.30 MB) | max_diff=9.54e-07 rel=1.15e-07 prob=0.00e+00 | CPU b=1: 1.22ms | b=5(139-draft): 3.12ms"
+  }
+}

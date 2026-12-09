@@ -79,8 +79,9 @@ def _compute_board_metrics(table: dict[str, Any], seat: int, route_key: str) -> 
     my_hp = int(me.get("hp", 0))
     my_hand = int(me.get("handCount", len(me.get("hand") or [])))
     is_kg = route_key == "kingdoms"
-    ally_hp = 0
-    enemy_hp = 0
+    is_comp = route_key in ("duel1v1", "team2v2", "team3v3")
+    ally_hp = 0.0
+    enemy_hp = 0.0
     alive = 0
     lord_alive = False
     for i, p in enumerate(players):
@@ -88,11 +89,16 @@ def _compute_board_metrics(table: dict[str, Any], seat: int, route_key: str) -> 
             alive += 1
         if i == seat:
             continue
-        hp = max(0, int(p.get("hp", 0))) if p.get("alive") else 0
+        hp = float(max(0, int(p.get("hp", 0)))) if p.get("alive") else 0.0
         pr = str(p.get("role") or "")
         if pr == "主公" and p.get("alive"):
             lord_alive = True
-        if is_kg:
+        if is_comp:
+            if pr and my_role and pr == my_role:
+                ally_hp += hp
+            else:
+                enemy_hp += hp
+        elif is_kg:
             if my_role and not my_role.startswith("野心家") and pr == my_role:
                 ally_hp += hp
             elif pr:
@@ -164,27 +170,63 @@ class LiveOnlineLearner:
         self.enabled = os.environ.get("INK_ONLINE_ENABLED", "1") != "0"
 
         ckpt_root = AI_DIR / "checkpoints"
+
+        def _pick_base(*rel_candidates: str) -> Path:
+            for rel in rel_candidates:
+                p = ckpt_root / rel
+                if p.exists():
+                    return p
+            return ckpt_root / rel_candidates[0]
+
         self.routes: dict[str, RouteOnlineState] = {
             "standard": RouteOnlineState(
                 route_key="standard",
-                base_ckpt=ckpt_root / "v2" / "ppo_best.pt",
-                online_ckpt=ckpt_root / "v2" / "online_latest.pt",
+                base_ckpt=_pick_base("v3_standard/ppo_best.pt", "v2/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v3_standard" / "online_latest.pt",
+                onnx_path=ckpt_root / "ink_policy_standard.onnx",
+                vocab_path=ckpt_root / "vocab.json",
+            ),
+            "identity": RouteOnlineState(
+                route_key="identity",
+                base_ckpt=_pick_base("v3_identity/ppo_best.pt", "v2/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v3_identity" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy.onnx",
                 vocab_path=ckpt_root / "vocab.json",
             ),
             "military8": RouteOnlineState(
                 route_key="military8",
-                base_ckpt=ckpt_root / "military8" / "ppo_best.pt",
-                online_ckpt=ckpt_root / "military8" / "online_latest.pt",
+                base_ckpt=_pick_base("v3_military8/ppo_best.pt", "military8/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v3_military8" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy_military8.onnx",
-                vocab_path=ckpt_root / "vocab_military8.json",
+                vocab_path=ckpt_root / "vocab.json",
             ),
             "kingdoms": RouteOnlineState(
                 route_key="kingdoms",
-                base_ckpt=ckpt_root / "kingdoms" / "ppo_best.pt",
-                online_ckpt=ckpt_root / "kingdoms" / "online_latest.pt",
+                base_ckpt=_pick_base("v3_kingdoms/ppo_best.pt", "kingdoms/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v3_kingdoms" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy_kingdoms.onnx",
                 vocab_path=ckpt_root / "vocab_kingdoms.json",
+            ),
+            "duel1v1": RouteOnlineState(
+                route_key="duel1v1",
+                base_ckpt=ckpt_root / "v3_duel1v1" / "ppo_best.pt",
+                online_ckpt=ckpt_root / "v3_duel1v1" / "online_latest.pt",
+                onnx_path=ckpt_root / "ink_policy_duel1v1.onnx",
+                vocab_path=ckpt_root / "vocab_competitive.json",
+            ),
+            "team2v2": RouteOnlineState(
+                route_key="team2v2",
+                base_ckpt=ckpt_root / "v3_team2v2" / "ppo_best.pt",
+                online_ckpt=ckpt_root / "v3_team2v2" / "online_latest.pt",
+                onnx_path=ckpt_root / "ink_policy_team2v2.onnx",
+                vocab_path=ckpt_root / "vocab_competitive.json",
+            ),
+            "team3v3": RouteOnlineState(
+                route_key="team3v3",
+                base_ckpt=ckpt_root / "v3_team3v3" / "ppo_best.pt",
+                online_ckpt=ckpt_root / "v3_team3v3" / "online_latest.pt",
+                onnx_path=ckpt_root / "ink_policy_team3v3.onnx",
+                vocab_path=ckpt_root / "vocab_competitive.json",
             ),
         }
         self._lock = threading.Lock()
@@ -302,6 +344,9 @@ class LiveOnlineLearner:
             if winner and winner != "和局":
                 if st.route_key == "kingdoms":
                     term = 1.0 if role == winner else -1.0
+                elif st.route_key in ("duel1v1", "team2v2", "team3v3"):
+                    win_side = str(winner).removesuffix("胜利")
+                    term = 1.0 if role == win_side else -1.0
                 else:
                     if role in ("主公", "忠臣"):
                         term = 1.0 if winner == "主公与忠臣" else -1.0
@@ -382,7 +427,8 @@ class LiveOnlineLearner:
             return False
         base_state = torch.load(st.base_ckpt, map_location=device, weights_only=False)
         vocab = base_state["vocab"]
-        arch = base_state.get("arch", {"d_model": 256, "nhead": 8, "num_layers": 4})
+        arch = dict(base_state.get("arch", {"d_model": 256, "nhead": 8, "num_layers": 4}))
+        arch.setdefault("cand_attn", False)
 
         ref_net = InkTransformerNet(vocab, **arch).to(device)
         ref_net.load_state_dict(base_state["model"])
@@ -547,6 +593,7 @@ class LiveOnlineLearner:
             self.on_swap(route_key, new_sess)
 
             # Save online checkpoint
+            st.online_ckpt.parent.mkdir(parents=True, exist_ok=True)
             torch.save(
                 {
                     "model": cpu_net.state_dict(),

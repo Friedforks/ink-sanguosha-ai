@@ -33,9 +33,9 @@ def fetch_vocab() -> dict:
 def main() -> None:
     vocab = fetch_vocab()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Testing InkTransformerNet on {device} ...")
+    print(f"Testing InkTransformerNet v3 (cand_attn=True) on {device} ...")
 
-    net = InkTransformerNet(vocab).to(device)
+    net = InkTransformerNet(vocab, cand_attn=True).to(device)
     n_params = sum(p.numel() for p in net.parameters())
     print(f"Total parameters: {n_params:,}")
 

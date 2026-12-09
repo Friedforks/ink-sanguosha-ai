@@ -157,6 +157,21 @@ def main() -> None:
         seat_policies=["rl"] * args.players,
         randomize_policies=False,
     )
+    comp_team_map = {
+        "team2v2": ["rl", "heuristic", "heuristic", "rl"],
+        "team3v3": ["rl", "rl", "rl", "heuristic", "heuristic", "heuristic"],
+    }
+    comp_opp_map = {
+        "team2v2": ["rl", "opp", "opp", "rl"],
+        "team3v3": ["rl", "rl", "rl", "opp", "opp", "opp"],
+    }
+    league_policies = comp_opp_map.get(
+        args.mode, (["rl", "rl"] + ["opp"] * (args.players - 2))[: args.players]
+    )
+    mix_policies = comp_team_map.get(
+        args.mode, (["rl", "rl"] + ["heuristic"] * (args.players - 2))[: args.players]
+    )
+
     league_sim = VectorSimPool(
         num_workers=league_workers,
         envs_per_worker=args.envs_per_worker,
@@ -165,7 +180,7 @@ def main() -> None:
         mode=args.mode,
         seed_base=400_000,
         shaping_weight=args.shaping_start,
-        seat_policies=(["rl", "rl"] + ["opp"] * (args.players - 2))[: args.players],
+        seat_policies=league_policies,
         randomize_policies=True,
     )
     mix_pool = VectorSimPool(
@@ -176,16 +191,17 @@ def main() -> None:
         mode=args.mode,
         seed_base=600_000,
         shaping_weight=args.shaping_start,
-        seat_policies=(["rl", "rl"] + ["heuristic"] * (args.players - 2))[: args.players],
+        seat_policies=mix_policies,
         randomize_policies=True,
     )
 
     vocab = sp_pool.vocab
-    arch = {"d_model": 256, "nhead": 8, "num_layers": 4}
+    arch = {"d_model": 256, "nhead": 8, "num_layers": 4, "cand_attn": True}
     ckpt = None
     if args.init_from and args.init_from.exists():
         ckpt = torch.load(args.init_from, map_location=device, weights_only=False)
-        arch = ckpt.get("arch", arch)
+        arch = dict(ckpt.get("arch", arch))
+        arch.setdefault("cand_attn", False)
     net = InkTransformerNet(vocab, **arch).to(device)
     if ckpt is not None:
         net.load_state_dict(ckpt["model"])
@@ -196,7 +212,10 @@ def main() -> None:
 
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.updates, eta_min=args.lr * 0.15)
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    use_scaler = device.type == "cuda" and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     # PFSP League archive of frozen historical opponents
     league_archive: list[LeagueMember] = [
@@ -383,7 +402,7 @@ def main() -> None:
                     if len(mb) < 32:
                         continue
                     optimizer.zero_grad(set_to_none=True)
-                    with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=device.type == "cuda"):
                         out = net(t_gf[mb], t_si[mb], t_sf[mb], t_hi[mb], t_ei[mb], t_oi[mb], t_of[mb], t_om[mb])
                         dist = torch.distributions.Categorical(logits=out["logits"])
                         new_logp = dist.log_prob(t_act[mb])
@@ -395,19 +414,36 @@ def main() -> None:
                         surr2 = torch.clamp(ratio, 1.0 - args.clip_eps, 1.0 + args.clip_eps) * adv_mb
                         pg_loss = -torch.min(surr1, surr2).mean()
                         v_loss = F.mse_loss(out["value"], t_ret[mb])
-                        bel_loss = F.cross_entropy(
-                            out["role_logits"].reshape(-1, 4), t_tr[mb].reshape(-1), ignore_index=-1
-                        )
+                        if args.belief_coef > 0:
+                            tr_targets = t_tr[mb]
+                            if args.mode == "kingdoms":
+                                # Avoid supervising unrevealed round-0 faction guessing where no public cues exist
+                                tr_targets = torch.where(
+                                    (t_gf[mb, 8] > 0.01).unsqueeze(-1), tr_targets, -1
+                                )
+                            bel_loss = F.cross_entropy(
+                                out["role_logits"].reshape(-1, 4), tr_targets.reshape(-1), ignore_index=-1
+                            )
+                        else:
+                            bel_loss = torch.zeros((), device=device)
                         if in_warmup:
                             loss = args.value_coef * v_loss + args.belief_coef * bel_loss
                         else:
                             loss = pg_loss + args.value_coef * v_loss + args.belief_coef * bel_loss - ent_coef * entropy
 
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-                    scaler.step(optimizer)
-                    scaler.update()
+                    if not torch.isfinite(loss):
+                        continue
+
+                    if use_scaler:
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                        optimizer.step()
 
                     pg_losses.append(float(pg_loss.item()))
                     v_losses.append(float(v_loss.item()))

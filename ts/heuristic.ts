@@ -4,26 +4,45 @@ import { getDecision, view } from '../../ink-sanguosha/game/engine';
 import type { Game } from '../../ink-sanguosha/game/types';
 
 const HERO_TIERS: Record<string, number> = {
+  // 神将 & 强力核心
   神曹操: 99, 神周瑜: 97, 神赵云: 96, 神甘宁: 96, 神吕蒙: 95, 神诸葛亮: 94, 神司马懿: 95,
+  神关羽: 86, 神吕布: 90, 神刘备: 91, 神陆逊: 92, 神张辽: 91,
+  // 界限突破 / 高强度常驻
+  界孙权: 96, 界徐盛: 94, 界黄盖: 91, 界吕布: 90, 界张辽: 92, 界郭嘉: 94, 界司马懿: 91,
+  界马超: 88, 界赵云: 89, 界甘宁: 88, 界周瑜: 89, 界大乔: 86, 界陆逊: 88, 界张飞: 87,
+  界曹操: 90, 界吴国太: 88, 界凌统: 87, 界法正: 89, 界高顺: 88, 界华佗: 94, 界许褚: 85,
+  // 标准 & 扩展名将
   孙权: 95, 华佗: 93, 郭嘉: 92, 荀彧: 92, 鲁肃: 92, 贾诩: 91, 貂蝉: 90, 曹操: 89, 曹丕: 89,
+  许攸: 93, 陈琳: 88, 钟会: 86, 邓艾: 86, 王基: 88, 李典: 86, 步练师: 85, 刘禅: 84,
   张辽: 88, 张郃: 88, 司马懿: 87, 甄姬: 86, 袁绍: 86, 周瑜: 85, 刘备: 84, 徐晃: 84, 郝昭: 86,
   黄月英: 83, 孙尚香: 82, 甘宁: 81, 大乔: 80, 太史慈: 82, 庞统: 83, 卧龙诸葛亮: 82,
+  荀攸: 87, 法正: 85, 曹植: 82, 曹冲: 86, 郭淮: 78, 曹彰: 81, 曹昂: 84, 徐庶: 83, SP徐庶: 86,
   诸葛亮: 79, 赵云: 78, 吕布: 77, 马超: 75, 关羽: 74, 夏侯惇: 72, 陆逊: 71, 孙策: 76,
-  张飞: 70, 许褚: 68, 黄盖: 66, 吕蒙: 62, 乐进: 76, 甘夫人: 75, 丁奉: 77, 孔融: 74,
-  田丰: 76, 纪灵: 74, 邹氏: 78, 马腾: 80, 潘凤: 72,
+  夏侯渊: 82, 黄忠: 82, 魏延: 80, 庞德: 79, 张春华: 85, 陆抗: 87, 蒯良蒯越: 86, 周妃: 84,
+  张飞: 70, 许褚: 68, 黄盖: 66, 吕蒙: 62, 姜维: 83, 祝融: 79, 孟获: 77, 左慈: 87,
+  张角: 80, 于吉: 81, 蔡文姬: 83, 小乔: 82, 周泰: 81, 典韦: 80, 颜良文丑: 83,
+  // 国战强将补充
+  乐进: 79, 甘夫人: 78, 丁奉: 79, 孔融: 76, 田丰: 78, 纪灵: 75, 邹氏: 81, 马腾: 82,
+  潘凤: 72, 沙摩柯: 82, 蒋钦: 76, 崔琰毛玠: 80, 君刘备: 88, 君张角: 86, 君孙权: 89, 君曹操: 90,
+};
+
+const COMMANDER_BONUS: Record<string, number> = {
+  孙权: 12, 华佗: 14, 界华佗: 14, 刘备: 12, 曹操: 10, 界曹操: 11, 郭嘉: 11, 界郭嘉: 12,
+  曹丕: 10, 步练师: 10, 荀彧: 10, 鲁肃: 9, 左慈: 9, 刘禅: 10,
+};
+
+const DUEL_BONUS: Record<string, number> = {
+  孙权: 12, 貂蝉: 11, 吕布: 10, 界吕布: 12, 黄月英: 10, 界徐盛: 12, 司马懿: 9, 界司马懿: 10,
+  甘宁: 9, 界甘宁: 10, 太史慈: 9, 张辽: 9, 界张辽: 10, 许褚: 7, 赵云: 8, 界赵云: 10,
 };
 
 const KEEP_VALUE: Record<string, number> = {
-  桃: 100, 无懈可击: 86, 闪: 82, 酒: 84, 无中生有: 78, 以逸待劳: 80, 远交近攻: 78,
+  桃: 100, 无懈可击: 86, '无懈可击·国': 86, 闪: 82, 酒: 84, 无中生有: 78, 以逸待劳: 80, 远交近攻: 78,
   顺手牵羊: 75, 乐不思蜀: 74, 兵粮寸断: 73, 过河拆桥: 70, 知己知彼: 70, 火攻: 68,
   决斗: 66, 南蛮入侵: 64, 万箭齐发: 63, 铁索连环: 56, 杀: 55, 火杀: 59, 雷杀: 59,
   桃园结义: 52, 五谷丰登: 50, 借刀杀人: 44, 闪电: 20,
 };
 
-/**
- * Estimate how likely each seat is to be aligned with the Lord (+1 = pro-Lord, -1 = Rebel).
- * Strictly uses only seat-visible information from `view(g, seat, false)`.
- */
 function estimateLordAlignment(obs: ReturnType<typeof view>, selfSeat: number): number[] {
   const n = obs.players.length;
   const score = new Array<number>(n).fill(0);
@@ -59,21 +78,19 @@ function estimateLordAlignment(obs: ReturnType<typeof view>, selfSeat: number): 
   return score;
 }
 
-/** Positive = ally, negative = enemy from selfSeat's perspective. */
 function relationScore(obs: ReturnType<typeof view>, selfSeat: number, targetSeat: number, align: number[]): number {
   if (targetSeat === selfSeat) return 1.0;
   const myRole = obs.players[selfSeat].role;
+  if (myRole === '暖色' || myRole === '冷色') return obs.players[targetSeat].role === myRole ? 1.0 : -1.0;
   const a = align[targetSeat];
   if (myRole === '主公' || myRole === '忠臣') return a;
   if (myRole === '反贼') return -a;
-  // Renegade (内奸): keep Lord alive while rebels live, eliminate weaker/stronger threats to balance
   const lord = obs.players.findIndex((p) => p.role === '主公');
   const aliveOthers = obs.players.filter((p, idx) => idx !== selfSeat && p.alive).length;
-  if (aliveOthers === 1) return -1.0; // 1v1 endgame vs Lord -> attack!
+  if (aliveOthers === 1) return -1.0;
   if (targetSeat === lord) {
     return obs.players[lord].hp <= 2 ? 0.8 : -0.15;
   }
-  // Prefer attacking rebels when rebels seem strong, or loyalists if lord is healthy
   return -Math.abs(a) * 0.5 - 0.1;
 }
 
@@ -96,6 +113,42 @@ function getMem(g: Game, seat: number) {
   return m;
 }
 
+function aoeNetScore(
+  obs: ReturnType<typeof view>,
+  selfSeat: number,
+  align: number[],
+  mode: string | undefined,
+  cardName: string,
+): number {
+  const is3v3 = mode === 'team3v3';
+  const mySide = obs.players[selfSeat].role;
+  let allyRisk = 0, enemyGain = 0;
+  for (let i = 0; i < obs.players.length; i++) {
+    if (i === selfSeat) continue;
+    const p = obs.players[i];
+    if (!p.alive) continue;
+    const rel = relationScore(obs, selfSeat, i, align);
+    const weight = is3v3 && (i === 1 || i === 4) ? 2.6 : 1.0;
+    const lethalBoost = p.hp <= 1 ? 1.8 : 1.0;
+    if (rel > 0.3) {
+      // Check legally visible ally hand for Dodge/Slash
+      let covered = false;
+      if (p.hand) {
+        covered = cardName === '万箭齐发'
+          ? p.hand.some((c) => c.name === '闪')
+          : p.hand.some((c) => c.name === '杀' || c.name === '火杀' || c.name === '雷杀');
+      }
+      if (!covered) allyRisk += weight * lethalBoost;
+      if (is3v3 && p.role === mySide && (i === 1 || i === 4) && p.hp <= 1 && !covered) {
+        allyRisk += 5.0; // Never risk killing own 1-HP commander!
+      }
+    } else if (rel < -0.3) {
+      enemyGain += weight * lethalBoost;
+    }
+  }
+  return enemyGain > allyRisk * 1.1 ? 68 : allyRisk >= 4.0 ? -30 : 28;
+}
+
 export function chooseHeuristicOption(g: Game): string {
   if (g.mode === 'kingdoms') return chooseKingdomHeuristicOption(g);
   const d = getDecision(g);
@@ -111,15 +164,59 @@ export function chooseHeuristicOption(g: Game): string {
   const handById = new Map(myHand.map((c) => [c.id, c]));
   const align = estimateLordAlignment(obs, seat);
   const prompt = d.prompt;
+  const is3v3 = g.mode === 'team3v3';
+  const isDuel = g.mode === 'duel1v1';
+  const is2v2 = g.mode === 'team2v2';
 
-  // 1. Hero draft
+  // 0a. Competitive general pool snake draft (pick-general:<idx>)
+  if (options[0].id.startsWith('pick-general:')) {
+    let best = options[0], bestScore = -1e9;
+    for (const o of options) {
+      let s: number;
+      if (o.label.startsWith('暗将')) {
+        s = 73; // Expected blind slot value
+      } else {
+        const hName = o.label.trim();
+        s = HERO_TIERS[hName] ?? 70;
+        if (isDuel) s += DUEL_BONUS[hName] ?? 0;
+        else if (is3v3) s += (COMMANDER_BONUS[hName] ?? 0) * 0.6;
+      }
+      if (s > bestScore) { bestScore = s; best = o; }
+    }
+    return best.id;
+  }
+
+  // 0b. Competitive draft order / 3v3 first-turn / 3v3 commander unit scheduling
+  if (options[0].id.startsWith('draft:') || options[0].id.startsWith('opening:')) {
+    return options[0].id;
+  }
+  if (options[0].id.startsWith('unit:')) {
+    let best = options[0], bestScore = -1e9;
+    for (const o of options) {
+      const uSeat = Number(o.id.slice(5));
+      const up = obs.players[uSeat];
+      if (!up) continue;
+      const isCmd = uSeat === 1 || uSeat === 4;
+      let s = up.handCount * 10 + (isCmd ? 6 : 16);
+      if (up.hp <= 1) s -= 12;
+      if (up.hand?.some((c) => c.name === '杀' || c.name === '无中生有' || c.name === '顺手牵羊')) s += 14;
+      if (s > bestScore) { bestScore = s; best = o; }
+    }
+    return best.id;
+  }
+
+  // 1. Hero draft & competitive lineup
   if (options[0].id.startsWith('hero:')) {
+    const isCommanderPick = is3v3 && prompt.includes('主帅');
     let best = options[0], bestScore = -1e9;
     for (const o of options) {
       const hName = o.id.slice(5);
-      let s = HERO_TIERS[hName] ?? 65;
-      if (self.role === '主公' && (hName === '曹操' || hName === '孙权' || hName === '刘备')) s += 8;
-      if (self.role === '内奸' && (hName === '孙权' || hName === '貂蝉' || hName === '吕布' || hName === '华佗')) s += 6;
+      let s = HERO_TIERS[hName] ?? 68;
+      if (self.role === '主公' && (hName === '曹操' || hName === '孙权' || hName === '刘备' || hName === '界曹操')) s += 9;
+      if (self.role === '内奸' && (hName === '孙权' || hName === '貂蝉' || hName === '吕布' || hName === '华佗' || hName === '界孙权')) s += 7;
+      if (isCommanderPick) s += COMMANDER_BONUS[hName] ?? 0;
+      if (isDuel) s += DUEL_BONUS[hName] ?? 0;
+      if (is2v2) s += (DUEL_BONUS[hName] ?? 0) * 0.5 + (COMMANDER_BONUS[hName] ?? 0) * 0.4;
       if (s > bestScore) { bestScore = s; best = o; }
     }
     return best.id;
@@ -151,22 +248,21 @@ export function chooseHeuristicOption(g: Game): string {
     if (passOpt) return passOpt.id;
   }
 
-  // 4. Response to Slash (闪) or 南蛮/决斗 (杀)
+  // 4. Response to Slash (闪) or 南蛮/决斗 (杀) or Nullify
   if (prompt.includes('打出') || prompt.includes('响应') || prompt.includes('需要')) {
     const playOpt = options.find((o) => o.id !== 'pass' && o.id !== 'cancel');
     const passOpt = options.find((o) => o.id === 'pass' || o.id === 'cancel');
-    // Nullify (无懈可击): only counter if trick hurts ally or helps enemy
     if (prompt.includes('无懈')) {
       const target = obs.resolution?.currentTarget;
       const trickName = obs.resolution?.name ?? '';
       const isHelpfulTrick = trickName === '无中生有' || trickName === '桃园结义' || trickName === '五谷丰登';
       const rel = target != null ? relationScore(obs, seat, target, align) : 0;
       const isCounteringNullify = !!obs.resolution?.counter;
-      const shouldNullify = !isCounteringNullify && ((isHelpfulTrick && rel < -0.3) || (!isHelpfulTrick && rel > 0.35));
+      const targetPriority = is3v3 && (target === 1 || target === 4) ? 0.45 : 0.35;
+      const shouldNullify = !isCounteringNullify && ((isHelpfulTrick && rel < -0.3) || (!isHelpfulTrick && rel > targetPriority));
       if (shouldNullify && playOpt) return playOpt.id;
       if (passOpt) return passOpt.id;
     }
-    // Always dodge or respond to avoid damage (except 郭嘉/曹操 when healthy & want to take 1? keep simple: always dodge!)
     if (playOpt) return playOpt.id;
   }
 
@@ -182,10 +278,11 @@ export function chooseHeuristicOption(g: Game): string {
       let s = isHelpful ? rel * 100 : -rel * 100;
       if (isHelpful) {
         s += (tp.maxHp - tp.hp) * 18;
+        if (is3v3 && (t === 1 || t === 4)) s += 35;
       } else {
-        // Focus fire low-HP enemies, and Rebels focus Lord
         s += (5 - tp.hp) * 14;
         if (self.role === '反贼' && tp.role === '主公') s += 35;
+        if (is3v3 && (t === 1 || t === 4) && rel < 0) s += 55;
         if (tp.handCount === 0) s += 10;
       }
       if (s > bestScore) { bestScore = s; best = o; }
@@ -198,16 +295,16 @@ export function chooseHeuristicOption(g: Game): string {
     return best.id;
   }
 
-  // 6. Skill invoke (yes/no): generally invoke positive skills (英姿/闭月/奸雄/反馈/遗计/集智/天妒/连营/枭姬/洛神/观星/铁骑)
+  // 6. Skill invoke (yes/no)
   const invokeOpt = options.find((o) => o.id === 'invoke');
   const passOpt = options.find((o) => o.id === 'pass');
   if (invokeOpt && passOpt) {
     if (prompt.includes('苦肉') && self.hp <= 2) return passOpt.id;
-    if (prompt.includes('裸衣') && !myHand.some((c) => c.name === '杀' || c.name === '决斗')) return passOpt.id;
+    if (prompt.includes('裸衣') && !myHand.some((c) => c.name === '杀' || c.name === '火杀' || c.name === '雷杀' || c.name === '决斗')) return passOpt.id;
     return invokeOpt.id;
   }
 
-  // 7. Play phase: score each playable card / skill vs ending turn
+  // 7. Play phase
   const endOpt = options.find((o) => o.id === 'end');
   if (endOpt) {
     let best = endOpt, bestScore = 0;
@@ -231,8 +328,8 @@ export function chooseHeuristicOption(g: Game): string {
           else if (c.name === '铁索连环') s = 30;
           else if (c.name === '五谷丰登') s = 68;
           else if (c.name === '杀' || c.name === '火杀' || c.name === '雷杀') s = hasEnemy ? 74 : 25;
-          else if (c.name === '决斗') s = hasEnemy && myHand.filter((x) => x.name === '杀').length >= 1 ? 72 : 15;
-          else if (c.name === '南蛮入侵' || c.name === '万箭齐发') s = 65;
+          else if (c.name === '决斗') s = hasEnemy && myHand.some((x) => x.name === '杀' || x.name === '火杀' || x.name === '雷杀') ? 72 : 15;
+          else if (c.name === '南蛮入侵' || c.name === '万箭齐发') s = aoeNetScore(obs, seat, align, g.mode, c.name);
           else if (c.name === '桃园结义') {
             let net = 0;
             for (let i = 0; i < obs.players.length; i++) {
@@ -257,7 +354,6 @@ export function chooseHeuristicOption(g: Game): string {
     return best.id;
   }
 
-  // Fallback: prefer non-cancel/non-pass if active choice, else first option
   const nonCancel = options.find((o) => o.id !== 'cancel');
   if (!nonCancel && mem.lastPlayOpt) mem.blocked.add(mem.lastPlayOpt);
   return (nonCancel ?? options[0]).id;
@@ -304,22 +400,22 @@ export function chooseKingdomHeuristicOption(g: Game): string {
     let best = options[0], bestScore = -1e9;
     for (const o of options) {
       const name = o.id.slice(7);
-      let s = HERO_TIERS[name] ?? 70;
+      let s = HERO_TIERS[name] ?? 72;
       const h = kingdomHero(name);
       if (h) s += h.hp * 6;
       if (chosenHead) {
-        if (isPerfectPair(chosenHead, name)) s += 24;
+        if (isPerfectPair(chosenHead, name)) s += 26;
         const hh = kingdomHero(chosenHead);
-        if (hh && h && (hh.hp + h.hp) % 1 === 0) s += 8;
+        if (hh && h && Number.isInteger(hh.hp + h.hp)) s += 8;
       } else {
-        if (cands.some((other) => other !== name && isPerfectPair(name, other))) s += 16;
+        if (cands.some((other) => other !== name && isPerfectPair(name, other))) s += 18;
       }
       if (s > bestScore) { bestScore = s; best = o; }
     }
     return best.id;
   }
 
-  // 2. Reward selection (首亮 / 珠联璧合 / 半阴阳鱼)
+  // 2. Reward selection
   if (prompt.includes('选择奖励')) {
     const healOpt = options.find((o) => o.id === 'heal');
     const drawOpt = options.find((o) => o.id === 'draw');
@@ -328,7 +424,7 @@ export function chooseKingdomHeuristicOption(g: Game): string {
     if (healOpt) return healOpt.id;
   }
 
-  // 3. Reveal windows (准备阶段 · 是否明置 / 发动暗将技能 · 是否明置)
+  // 3. Reveal windows
   if (prompt.includes('是否明置')) {
     const bothOpt = options.find((o) => o.id === 'both');
     const headOpt = options.find((o) => o.id === 'head');
@@ -380,7 +476,7 @@ export function chooseKingdomHeuristicOption(g: Game): string {
     if (passOpt) return passOpt.id;
   }
 
-  // 6. Response (闪 / 杀 / 无懈)
+  // 6. Response
   if (prompt.includes('打出') || prompt.includes('响应') || prompt.includes('需要')) {
     const playOpt = options.find((o) => o.id !== 'pass' && o.id !== 'cancel');
     const passOpt = options.find((o) => o.id === 'pass' || o.id === 'cancel');
@@ -398,7 +494,7 @@ export function chooseKingdomHeuristicOption(g: Game): string {
     if (playOpt) return playOpt.id;
   }
 
-  // 7. Target selection (strictly avoid hitting known same-faction allies!)
+  // 7. Target selection
   const targetOpts = options.filter((o) => o.targetSeat !== undefined || o.id.startsWith('kgRange:'));
   if (targetOpts.length > 0) {
     const isHelpful = prompt.includes('仁德') || prompt.includes('遗计') || prompt.includes('青囊') || prompt.includes('结姻') || prompt.includes('交给') || prompt.includes('回复') || prompt.includes('直谏') || prompt.includes('淑慎') || prompt.includes('礼让');
@@ -436,7 +532,7 @@ export function chooseKingdomHeuristicOption(g: Game): string {
   const passOpt = options.find((o) => o.id === 'pass');
   if (invokeOpt && passOpt) {
     if (prompt.includes('苦肉') && selfP.hp <= 2) return passOpt.id;
-    if (prompt.includes('裸衣') && !myHand.some((c) => c.name === '杀' || c.name === '决斗')) return passOpt.id;
+    if (prompt.includes('裸衣') && !myHand.some((c) => c.name === '杀' || c.name === '火杀' || c.name === '雷杀' || c.name === '决斗')) return passOpt.id;
     return invokeOpt.id;
   }
 
@@ -470,7 +566,7 @@ export function chooseKingdomHeuristicOption(g: Game): string {
           else if (c.name === '酒') s = hasEnemy && myHand.some((x) => x.name === '杀' || x.name === '火杀' || x.name === '雷杀') ? 78 : -20;
           else if (c.name === '五谷丰登') s = 66;
           else if (c.name === '杀' || c.name === '火杀' || c.name === '雷杀') s = hasEnemy ? 74 : 25;
-          else if (c.name === '决斗') s = hasEnemy && myHand.filter((x) => x.name === '杀').length >= 1 ? 72 : 15;
+          else if (c.name === '决斗') s = hasEnemy && myHand.some((x) => x.name === '杀' || x.name === '火杀' || x.name === '雷杀') ? 72 : 15;
           else if (c.name === '南蛮入侵' || c.name === '万箭齐发') s = 60;
           else if (c.name === '桃园结义') {
             let net = 0;

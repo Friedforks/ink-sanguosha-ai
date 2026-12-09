@@ -1,9 +1,11 @@
 import { cardMeta, heroesForRuleset } from '../../ink-sanguosha/game/catalog';
-import { kingdomHero } from '../../ink-sanguosha/game/kingdoms-catalog';
+import { isPerfectPair, kingdomHero } from '../../ink-sanguosha/game/kingdoms-catalog';
 import { attackRange, distance } from '../../ink-sanguosha/game/cards';
+import { teammateHand } from '../../ink-sanguosha/game/competition';
 import type { Game } from '../../ink-sanguosha/game/types';
 import {
   CARD_TYPES,
+  COMP_SEAT_FLOAT_DIM,
   EVENT_INT_DIM,
   GLOBAL_DIM,
   HAND_INT_DIM,
@@ -27,6 +29,7 @@ import {
   eventTypeToId,
   factionToId,
   heroToId,
+  isCompetitiveMode,
   kgFactionToId,
   kgHeroToId,
   kgPrefixToId,
@@ -43,14 +46,14 @@ export interface EncodedStep {
   numOptions: number;
   optionIds: string[];
   globalFeats: number[];
-  seatInts: number[];        // MAX_SEATS * SEAT_INT_DIM
-  seatFloats: number[];      // MAX_SEATS * SEAT_FLOAT_DIM
-  handInts: number[];        // MAX_HAND * HAND_INT_DIM
-  eventInts: number[];       // MAX_EVENTS * EVENT_INT_DIM
-  optInts: number[];         // MAX_OPTIONS * OPT_INT_DIM
-  optFloats: number[];       // MAX_OPTIONS * OPT_FLOAT_DIM
-  trueRoles?: number[];      // MAX_SEATS (-1 for pad)
-  omniSeatFloats?: number[]; // MAX_SEATS * OMNI_SEAT_FLOAT_DIM
+  seatInts: number[];
+  seatFloats: number[];
+  handInts: number[];
+  eventInts: number[];
+  optInts: number[];
+  optFloats: number[];
+  trueRoles?: number[];
+  omniSeatFloats?: number[];
 }
 
 export interface BinaryBatchBuffers {
@@ -70,9 +73,15 @@ export interface BinaryBatchBuffers {
   shapingRewards: Float32Array;
 }
 
-export function allocBatchBuffers(numEnvs: number, isKingdoms = false): BinaryBatchBuffers {
-  const sIntDim = isKingdoms ? KINGDOM_SEAT_INT_DIM : SEAT_INT_DIM;
-  const sFloatDim = isKingdoms ? KINGDOM_SEAT_FLOAT_DIM : SEAT_FLOAT_DIM;
+export function allocBatchBuffers(numEnvs: number, modeOrIsKg: string | boolean = false): BinaryBatchBuffers {
+  const mode = typeof modeOrIsKg === 'string' ? modeOrIsKg : (modeOrIsKg ? 'kingdoms' : 'identity');
+  const sIntDim = mode === 'kingdoms' ? KINGDOM_SEAT_INT_DIM : SEAT_INT_DIM;
+  const sFloatDim =
+    mode === 'kingdoms'
+      ? KINGDOM_SEAT_FLOAT_DIM
+      : isCompetitiveMode(mode)
+        ? COMP_SEAT_FLOAT_DIM
+        : SEAT_FLOAT_DIM;
   return {
     numEnvs,
     globalFeats: new Float32Array(numEnvs * GLOBAL_DIM),
@@ -112,7 +121,7 @@ function clamp01(v: number): number {
 }
 
 const CARD_OPT_RE = /^(?:card|wusheng|longdan|qixi|guose|liuli|discard|axe|spear|add|top|bottom|recast|pick|visible):(\d+)$/;
-const TARGET_SEAT_RE = /^(?:seat|target):(\d+)$/;
+const TARGET_SEAT_RE = /^(?:seat|target|unit|opening):(\d+)$/;
 const TAIL_NUM_RE = /:(\d+)$/;
 
 function cardIdFromOption(optId: string): number | undefined {
@@ -133,6 +142,22 @@ function targetSeatFromOption(optId: string, label: string, n: number, players: 
     if (label && pname && label.includes(pname)) return i;
   }
   return undefined;
+}
+
+function isKnownIdentityAlly(selfRole: string | undefined, targetRole: string | undefined, sameSeat: boolean): boolean {
+  if (sameSeat) return true;
+  if (!selfRole || !targetRole) return false;
+  if (selfRole === '主公' || selfRole === '忠臣') return targetRole === '主公' || targetRole === '忠臣';
+  if (selfRole === '反贼') return targetRole === '反贼';
+  return false;
+}
+
+function isKnownIdentityEnemy(selfRole: string | undefined, targetRole: string | undefined, sameSeat: boolean): boolean {
+  if (sameSeat || !selfRole || !targetRole) return false;
+  if (selfRole === '主公' || selfRole === '忠臣') return targetRole === '反贼' || targetRole === '内奸';
+  if (selfRole === '反贼') return targetRole === '主公' || targetRole === '忠臣';
+  if (selfRole === '内奸') return true;
+  return false;
 }
 
 /**
@@ -237,6 +262,7 @@ export function encodeDecisionInto(
   const isDraft = g.phase === '选将';
   const freeDraft = g.draftMode === 'free';
   let rulesetHeroes: ReturnType<typeof heroesForRuleset> | null = null;
+  const visRolesByAbs = new Array<string>(n).fill('');
 
   for (let rel = 0; rel < n; rel++) {
     const abs = (seat + rel) % n;
@@ -253,6 +279,7 @@ export function encodeDecisionInto(
     const visHp = showHero ? gp.hp : 0;
     const visMaxHp = showHero ? gp.maxHp : 0;
     const visRoleStr = known || !gp.alive || gp.role === '主公' ? gp.role : '';
+    visRolesByAbs[abs] = visRoleStr;
 
     const iBase = siOff + rel * SEAT_INT_DIM;
     const fBase = sfOff + rel * SEAT_FLOAT_DIM;
@@ -356,7 +383,6 @@ export function encodeDecisionInto(
     if (rawOptions[k].id === 'end') hasEnd = true;
   }
 
-  // Build tiny Set of legally visible card IDs (own hand + all equip/judge)
   const visibleCards = new Set<number>(selfP.hand);
   for (let i = 0; i < n; i++) {
     const p = g.players[i];
@@ -411,6 +437,15 @@ export function encodeDecisionInto(
     of[fBase + 1] = CONSERVATIVE_PREFIXES.has(prefix) ? 1 : 0;
     of[fBase + 2] = cardObj && AGGRESSIVE_CARDS.has(cardObj.name) ? 1 : 0;
     of[fBase + 3] = cardObj && DEFENSIVE_CARDS.has(cardObj.name) ? 1 : 0;
+
+    if (targetAbs !== undefined && targetAbs >= 0 && targetAbs < n) {
+      const tVisRole = visRolesByAbs[targetAbs];
+      const tPlayer = g.players[targetAbs];
+      of[fBase + 4] = isKnownIdentityAlly(selfP.role, tVisRole, targetAbs === seat) ? 1 : 0;
+      of[fBase + 5] = isKnownIdentityEnemy(selfP.role, tVisRole, targetAbs === seat) ? 1 : 0;
+      of[fBase + 6] = tPlayer.alive && tPlayer.hp <= 1 ? 1 : 0;
+    }
+    of[fBase + 7] = selfP.hp < selfP.maxHp && cardObj?.name === '桃' ? 1 : 0;
   }
   if (validCount === 0 && numOpts > 0) {
     for (let k = 0; k < numOpts; k++) of[ofOff + k * OPT_FLOAT_DIM + 0] = 1;
@@ -460,13 +495,12 @@ export function encodeDecisionInto(
   return { seat, numOptions: numOpts, optionIds };
 }
 
-const singleBuf = allocBatchBuffers(1);
-const singleKgBuf = allocBatchBuffers(1, true);
+const singleBuf = allocBatchBuffers(1, 'identity');
+const singleKgBuf = allocBatchBuffers(1, 'kingdoms');
+const singleCompBuf = allocBatchBuffers(1, 'duel1v1');
 
 /**
  * Zero-clone legal featurizer specifically for Kingdoms (国战) mode.
- * Encodes dual generals (head + deputy), revealed/hidden status, faction ally/enemy flags,
- * ambitionist risk, and kgHero/kg/kgRange/head/deputy/both/draw/heal actions.
  */
 export function encodeKingdomDecisionInto(
   g: Game,
@@ -487,7 +521,7 @@ export function encodeKingdomDecisionInto(
   const myEffectiveSide = selfP.role || myPrivateFaction;
   const iAmAmbitionist = selfP.role.startsWith('野心家');
 
-  // --- 1. Global features [40] ---
+  // --- 1. Global features [GLOBAL_DIM = 40] ---
   const gOff = envIdx * GLOBAL_DIM;
   const gf = bufs.globalFeats;
   gf.fill(0, gOff, gOff + GLOBAL_DIM);
@@ -549,7 +583,6 @@ export function encodeKingdomDecisionInto(
   gf[gOff + 36] = selfP.kingdom?.headShown ? 1 : 0;
   gf[gOff + 37] = selfP.kingdom?.deputyShown ? 1 : 0;
   gf[gOff + 38] = clamp01((aliveCount - 1) / 7);
-  // Ambitionist risk if self has not revealed yet
   const ambitionistRisk = !selfP.role && !!myPrivateFaction && sameFactionRevealed + 1 > n / 2;
   gf[gOff + 39] = ambitionistRisk ? 1 : 0;
 
@@ -562,6 +595,8 @@ export function encodeKingdomDecisionInto(
   sf.fill(0, sfOff, sfOff + MAX_SEATS * KINGDOM_SEAT_FLOAT_DIM);
 
   const myRange = selfP.alive ? attackRange(g, seat) : 1;
+  const knownAllyByAbs = new Array<boolean>(n).fill(false);
+  const knownEnemyByAbs = new Array<boolean>(n).fill(false);
 
   for (let rel = 0; rel < n; rel++) {
     const abs = (seat + rel) % n;
@@ -580,7 +615,7 @@ export function encodeKingdomDecisionInto(
 
     si[iBase + 0] = kgHeroToId.get(visHead) ?? 0;
     si[iBase + 1] = visFacId;
-    si[iBase + 2] = visFacId; // 0=暗置, 1=魏, 2=蜀, 3=吴, 4=群, 5=野心家
+    si[iBase + 2] = visFacId;
 
     let weaponId = 0, armorId = 0, plusId = 0, minusId = 0;
     for (let j = 0; j < gp.equip.length; j++) {
@@ -633,6 +668,8 @@ export function encodeKingdomDecisionInto(
       rel !== 0 && !!gp.role && (iAmAmbitionist || gp.role.startsWith('野心家') || (!!myEffectiveSide && gp.role !== myEffectiveSide));
     sf[fBase + 18] = isKnownAlly ? 1 : 0;
     sf[fBase + 19] = isKnownEnemy ? 1 : 0;
+    knownAllyByAbs[abs] = isKnownAlly;
+    knownEnemyByAbs[abs] = isKnownEnemy;
   }
 
   // --- 3. Own hand cards ---
@@ -709,7 +746,6 @@ export function encodeKingdomDecisionInto(
     const prefix = colon >= 0 ? o.id.slice(0, colon) : o.id;
     const pId = kgPrefixToId.get(prefix) ?? 0;
 
-    // Unwrap kg:head:<inner> / kg:deputy:<inner> for card/skill parsing
     let innerId = o.id;
     if (prefix === 'kg') {
       const parts = o.id.split(':');
@@ -733,10 +769,18 @@ export function encodeKingdomDecisionInto(
     const tRel = relSeat(targetAbs, seat, n);
 
     let symId = 0;
-    if (prefix === 'kgHero') symId = lookupKgSymbolId(o.id.slice(7));
-    else if (innerId.startsWith('skill:')) symId = lookupKgSymbolId(innerId.slice(6));
-    else if (cardObj) symId = lookupKgSymbolId(cardObj.name);
-    else {
+    let isPairSynergy = false;
+    if (prefix === 'kgHero') {
+      const heroName = o.id.slice(7);
+      symId = lookupKgSymbolId(heroName);
+      if (selfP.kingdom?.head) {
+        isPairSynergy = isPerfectPair(selfP.kingdom.head, heroName);
+      }
+    } else if (innerId.startsWith('skill:')) {
+      symId = lookupKgSymbolId(innerId.slice(6));
+    } else if (cardObj) {
+      symId = lookupKgSymbolId(cardObj.name);
+    } else {
       const head = o.label.split(/[ ·：（(]/)[0];
       symId = lookupKgSymbolId(head);
     }
@@ -757,6 +801,14 @@ export function encodeKingdomDecisionInto(
     of[fBase + 1] = CONSERVATIVE_PREFIXES.has(prefix) ? 1 : 0;
     of[fBase + 2] = cardObj && AGGRESSIVE_CARDS.has(cardObj.name) ? 1 : 0;
     of[fBase + 3] = cardObj && DEFENSIVE_CARDS.has(cardObj.name) ? 1 : 0;
+
+    if (targetAbs !== undefined && targetAbs >= 0 && targetAbs < n) {
+      const tPlayer = g.players[targetAbs];
+      of[fBase + 4] = knownAllyByAbs[targetAbs] ? 1 : 0;
+      of[fBase + 5] = knownEnemyByAbs[targetAbs] ? 1 : 0;
+      of[fBase + 6] = tPlayer.alive && tPlayer.hp <= 1 ? 1 : 0;
+    }
+    of[fBase + 7] = isPairSynergy ? 1 : 0;
   }
   if (validCount === 0 && numOpts > 0) {
     for (let k = 0; k < numOpts; k++) of[ofOff + k * OPT_FLOAT_DIM + 0] = 1;
@@ -807,6 +859,385 @@ export function encodeKingdomDecisionInto(
   return { seat, numOptions: numOpts, optionIds };
 }
 
+/**
+ * Zero-clone legal featurizer for Competitive modes (`duel1v1`, `team2v2`, `team3v3`).
+ * Encodes public team alignment (暖色/冷色), 3v3 commander & round-acted status,
+ * 1v1 reserve roster size, 2v2/3v3 visible teammate hands, and pick-general / unit scheduling.
+ */
+export function encodeCompetitiveDecisionInto(
+  g: Game,
+  bufs: BinaryBatchBuffers,
+  envIdx: number,
+  includePrivileged = true,
+  blockedPlayOpts?: Set<string>,
+): { seat: number; numOptions: number; optionIds: string[] } {
+  const d = g.decision;
+  if (!d) throw new Error('encodeCompetitiveDecisionInto called when g.decision is null');
+  const seat = d.seat;
+  const n = g.players.length;
+  const selfP = g.players[seat];
+  const promptType = classifyPrompt(d.prompt);
+  const res = g.resolutionStack?.length ? g.resolutionStack[g.resolutionStack.length - 1] : g.lastResolution;
+  const comp = g.competition;
+  const isDuel = g.mode === 'duel1v1';
+  const is3v3 = g.mode === 'team3v3';
+  const isCommander = (idx: number) => is3v3 && (idx === 1 || idx === 4);
+
+  // --- 1. Global features [GLOBAL_DIM = 40] ---
+  const gOff = envIdx * GLOBAL_DIM;
+  const gf = bufs.globalFeats;
+  gf.fill(0, gOff, gOff + GLOBAL_DIM);
+
+  const phaseIdx = PHASES.indexOf(g.phase as (typeof PHASES)[number]);
+  gf[gOff + (phaseIdx >= 0 ? phaseIdx : 7)] = 1;
+  gf[gOff + 8] = clamp01(g.round / 25);
+  gf[gOff + 9] = clamp01(g.pile.length / 108);
+  gf[gOff + 10] = clamp01(g.discard.length / 108);
+  gf[gOff + 11] = n / MAX_SEATS;
+
+  let aliveCount = 0;
+  let allyHpSum = 0, enemyHpSum = 0;
+  let unactedAllies = 0, aliveAllies = 0;
+  const actedSet = new Set(comp?.acted ?? []);
+  for (let i = 0; i < n; i++) {
+    const p = g.players[i];
+    if (p.alive) aliveCount++;
+    const hpVal = p.alive ? Math.max(0, p.hp) : 0;
+    if (p.role === selfP.role) {
+      allyHpSum += hpVal;
+      if (p.alive) {
+        aliveAllies++;
+        if (!actedSet.has(i)) unactedAllies++;
+      }
+    } else {
+      enemyHpSum += hpVal;
+    }
+  }
+  gf[gOff + 12] = aliveCount / MAX_SEATS;
+  gf[gOff + 13] = selfP.role === '暖色' ? 1 : 0;
+  gf[gOff + 14] = selfP.role === '冷色' ? 1 : 0;
+  gf[gOff + 15] = isDuel ? 1 : 0;
+  gf[gOff + 16] = is3v3 ? 1 : 0;
+  gf[gOff + 17] = g.active === seat ? 1 : 0;
+  gf[gOff + 18] = relSeat(g.active, seat, n) / MAX_SEATS;
+  gf[gOff + 19] = res && res.phase === 'resolving' ? 1 : 0;
+  gf[gOff + 20] = res && res.source === seat ? 1 : 0;
+  gf[gOff + 21] = res && res.currentTarget === seat ? 1 : 0;
+  gf[gOff + 22] = res && res.counter ? 1 : 0;
+  gf[gOff + 23] = promptType / 18;
+  gf[gOff + 24] = isCommander(seat) ? 1 : 0;
+
+  const myReserves = isDuel && comp ? (comp.lineup[seat]?.length ?? 0) : 0;
+  const enemyReserves = isDuel && comp ? (comp.lineup[1 - seat]?.length ?? 0) : 0;
+  gf[gOff + 25] = clamp01(myReserves / 2);
+  gf[gOff + 26] = clamp01(enemyReserves / 2);
+  gf[gOff + 27] = aliveAllies > 0 ? unactedAllies / aliveAllies : 0;
+
+  let dPeach = 0, dDodge = 0, dSlash = 0, dNullify = 0, dAoe = 0, dControl = 0, dIndulge = 0, dDraw2 = 0;
+  const discardArr = g.discard;
+  for (let i = 0; i < discardArr.length; i++) {
+    const cname = g.cards[discardArr[i]]?.name;
+    if (cname === '桃') dPeach++;
+    else if (cname === '闪') dDodge++;
+    else if (cname === '杀' || cname === '火杀' || cname === '雷杀') dSlash++;
+    else if (cname === '无懈可击') dNullify++;
+    else if (cname === '南蛮入侵' || cname === '万箭齐发') dAoe++;
+    else if (cname === '顺手牵羊' || cname === '过河拆桥') dControl++;
+    else if (cname === '乐不思蜀' || cname === '兵粮寸断') dIndulge++;
+    else if (cname === '无中生有') dDraw2++;
+  }
+  gf[gOff + 28] = clamp01(dPeach / 8);
+  gf[gOff + 29] = clamp01(dDodge / 15);
+  gf[gOff + 30] = clamp01(dSlash / 30);
+  gf[gOff + 31] = clamp01(dNullify / 4);
+  gf[gOff + 32] = clamp01(dAoe / 4);
+  gf[gOff + 33] = clamp01(dControl / 11);
+  gf[gOff + 34] = clamp01(dIndulge / 3);
+  gf[gOff + 35] = clamp01(dDraw2 / 4);
+  gf[gOff + 36] = g.active === seat ? clamp01((g.turn?.slashes ?? 0) / 3) : 0;
+  let hasCrossbow = selfP.hero === '张飞';
+  if (!hasCrossbow) {
+    for (let i = 0; i < selfP.equip.length; i++) {
+      if (g.cards[selfP.equip[i]].name === '诸葛连弩') { hasCrossbow = true; break; }
+    }
+  }
+  gf[gOff + 37] = hasCrossbow ? 1 : 0;
+  gf[gOff + 38] = clamp01((aliveCount - 1) / 5);
+  if (is3v3) {
+    const myCmd = seat < 3 ? 1 : 4;
+    const enCmd = 5 - myCmd;
+    gf[gOff + 39] = clamp01(0.5 + (g.players[myCmd].hp - g.players[enCmd].hp) / 10);
+  } else {
+    gf[gOff + 39] = clamp01(0.5 + (allyHpSum - enemyHpSum) / 10);
+  }
+
+  // --- 2. Seat features rotated around self [MAX_SEATS, 9] & [MAX_SEATS, 24] ---
+  const siOff = envIdx * MAX_SEATS * SEAT_INT_DIM;
+  const sfOff = envIdx * MAX_SEATS * COMP_SEAT_FLOAT_DIM;
+  const si = bufs.seatInts;
+  const sf = bufs.seatFloats;
+  si.fill(0, siOff, siOff + MAX_SEATS * SEAT_INT_DIM);
+  sf.fill(0, sfOff, sfOff + MAX_SEATS * COMP_SEAT_FLOAT_DIM);
+
+  const myRange = selfP.alive ? attackRange(g, seat) : 1;
+  const isDraft = g.phase === '选将';
+
+  for (let rel = 0; rel < n; rel++) {
+    const abs = (seat + rel) % n;
+    const gp = g.players[abs];
+    const known = abs === seat || !!g.winner || teammateHand(g, seat, abs);
+    const showHero = !isDraft || known;
+    const visHero = showHero ? gp.hero : '';
+    const visFaction = showHero ? gp.faction : '';
+    const visHp = showHero ? gp.hp : 0;
+    const visMaxHp = showHero ? gp.maxHp : 0;
+
+    const iBase = siOff + rel * SEAT_INT_DIM;
+    const fBase = sfOff + rel * COMP_SEAT_FLOAT_DIM;
+
+    si[iBase + 0] = heroToId.get(visHero) ?? 0;
+    si[iBase + 1] = factionToId.get(visFaction) ?? 0;
+    si[iBase + 2] = gp.role === '暖色' ? 1 : gp.role === '冷色' ? 2 : 0;
+
+    let weaponId = 0, armorId = 0, plusId = 0, minusId = 0;
+    for (let k = 0; k < gp.equip.length; k++) {
+      const cname = g.cards[gp.equip[k]].name;
+      const t = cardMeta[cname]?.type;
+      const cid = cardNameToId.get(cname) ?? 0;
+      if (t === '武器') weaponId = cid;
+      else if (t === '防具') armorId = cid;
+      else if (t === '+1马') plusId = cid;
+      else if (t === '-1马') minusId = cid;
+    }
+    si[iBase + 3] = weaponId;
+    si[iBase + 4] = armorId;
+    si[iBase + 5] = plusId;
+    si[iBase + 6] = minusId;
+    if (gp.judge.length > 0) {
+      const j0 = gp.judge[0];
+      const j0Name = gp.flags.delayedAs?.[j0] ?? g.cards[j0].name;
+      si[iBase + 7] = cardNameToId.get(j0Name) ?? 0;
+    }
+    if (gp.judge.length > 1) {
+      const j1 = gp.judge[1];
+      const j1Name = gp.flags.delayedAs?.[j1] ?? g.cards[j1].name;
+      si[iBase + 8] = cardNameToId.get(j1Name) ?? 0;
+    }
+
+    const dDist = gp.alive && selfP.alive && abs !== seat ? distance(g, seat, abs) : 0;
+    const isAlly = gp.role === selfP.role;
+    sf[fBase + 0] = 1;
+    sf[fBase + 1] = gp.alive ? 1 : 0;
+    sf[fBase + 2] = rel === 0 ? 1 : 0;
+    sf[fBase + 3] = g.active === abs ? 1 : 0;
+    sf[fBase + 4] = clamp01(visHp / 5);
+    sf[fBase + 5] = clamp01(visMaxHp / 5);
+    sf[fBase + 6] = clamp01((visMaxHp - visHp) / 5);
+    sf[fBase + 7] = gp.alive && showHero && visHp <= 1 ? 1 : 0;
+    sf[fBase + 8] = clamp01(gp.hand.length / 10);
+    sf[fBase + 9] = gp.flags.flipped ? 1 : 0;
+    sf[fBase + 10] = gp.flags.chained ? 1 : 0;
+    sf[fBase + 11] = gp.flags.silenced ? 1 : 0;
+    sf[fBase + 12] = gp.alive && abs !== seat ? clamp01(dDist / 5) : 0;
+    sf[fBase + 13] = gp.alive && abs !== seat && dDist <= myRange ? 1 : 0;
+    sf[fBase + 14] = res && res.source === abs ? 1 : 0;
+    sf[fBase + 15] = res && res.currentTarget === abs ? 1 : 0;
+    // Competitive extended slots [16..23]
+    sf[fBase + 16] = isAlly ? 1 : 0;
+    sf[fBase + 17] = isAlly ? 0 : 1;
+    sf[fBase + 18] = isCommander(abs) ? 1 : 0;
+    sf[fBase + 19] = actedSet.has(abs) ? 1 : 0;
+    sf[fBase + 20] = isDuel && comp ? clamp01((comp.lineup[abs]?.length ?? 0) / 2) : 0;
+
+    if (abs !== seat && teammateHand(g, seat, abs)) {
+      let aSlash = 0, aDodge = 0, aSave = 0;
+      for (let k = 0; k < gp.hand.length; k++) {
+        const cn = g.cards[gp.hand[k]].name;
+        if (cn === '杀' || cn === '火杀' || cn === '雷杀') aSlash++;
+        else if (cn === '闪') aDodge++;
+        else if (cn === '桃' || cn === '无懈可击') aSave++;
+      }
+      sf[fBase + 21] = clamp01(aSlash / 4);
+      sf[fBase + 22] = clamp01(aDodge / 4);
+      sf[fBase + 23] = clamp01(aSave / 4);
+    }
+  }
+
+  // --- 3. Own hand cards ---
+  const hiOff = envIdx * MAX_HAND * HAND_INT_DIM;
+  const hi = bufs.handInts;
+  hi.fill(0, hiOff, hiOff + MAX_HAND * HAND_INT_DIM);
+  const handCount = Math.min(selfP.hand.length, MAX_HAND);
+  for (let i = 0; i < handCount; i++) {
+    const c = g.cards[selfP.hand[i]];
+    const base = hiOff + i * HAND_INT_DIM;
+    hi[base + 0] = cardNameToId.get(c.name) ?? 0;
+    hi[base + 1] = cardTypeToId.get(cardMeta[c.name]?.type ?? '无') ?? 0;
+    hi[base + 2] = suitToId.get(c.suit) ?? 0;
+    hi[base + 3] = c.rank;
+  }
+
+  // --- 4. Recent public events ---
+  const eiOff = envIdx * MAX_EVENTS * EVENT_INT_DIM;
+  const ei = bufs.eventInts;
+  ei.fill(0, eiOff, eiOff + MAX_EVENTS * EVENT_INT_DIM);
+  const events = g.events;
+  if (events && events.length > 0) {
+    const startEv = Math.max(0, events.length - MAX_EVENTS);
+    for (let i = startEv; i < events.length; i++) {
+      const ev = events[i];
+      const base = eiOff + (i - startEv) * EVENT_INT_DIM;
+      ei[base + 0] = eventTypeToId.get(ev.type) ?? 0;
+      ei[base + 1] = relSeat(ev.from, seat, n);
+      ei[base + 2] = relSeat(ev.to, seat, n);
+      ei[base + 3] = lookupSymbolId(ev.label);
+      ei[base + 4] = eventStageToId.get(ev.stage ?? 'none') ?? 0;
+      const amt = ev.amount ?? 0;
+      ei[base + 5] = amt < 0 ? 0 : amt > 5 ? 5 : amt;
+    }
+  }
+
+  // --- 5. Legal candidate options ---
+  const oiOff = envIdx * MAX_OPTIONS * OPT_INT_DIM;
+  const ofOff = envIdx * MAX_OPTIONS * OPT_FLOAT_DIM;
+  const oi = bufs.optInts;
+  const of = bufs.optFloats;
+  oi.fill(0, oiOff, oiOff + MAX_OPTIONS * OPT_INT_DIM);
+  of.fill(0, ofOff, ofOff + MAX_OPTIONS * OPT_FLOAT_DIM);
+
+  const rawOptions = d.options;
+  const numOpts = Math.min(rawOptions.length, MAX_OPTIONS);
+  const optionIds = new Array<string>(numOpts);
+  let hasEnd = false;
+  for (let k = 0; k < numOpts; k++) {
+    optionIds[k] = rawOptions[k].id;
+    if (rawOptions[k].id === 'end') hasEnd = true;
+  }
+
+  const visibleCards = new Set<number>(selfP.hand);
+  for (let i = 0; i < n; i++) {
+    const p = g.players[i];
+    if (i !== seat && teammateHand(g, seat, i)) {
+      for (let k = 0; k < p.hand.length; k++) visibleCards.add(p.hand[k]);
+    }
+    for (let k = 0; k < p.equip.length; k++) visibleCards.add(p.equip[k]);
+    for (let k = 0; k < p.judge.length; k++) visibleCards.add(p.judge[k]);
+  }
+  if (g.reveals) {
+    for (let i = 0; i < g.reveals.length; i++) {
+      const cards = g.reveals[i].cards;
+      for (let k = 0; k < cards.length; k++) {
+        const c = cards[k] as { id?: number };
+        if (typeof c.id === 'number') visibleCards.add(c.id);
+      }
+    }
+  }
+
+  let validCount = 0;
+  for (let k = 0; k < numOpts; k++) {
+    const o = rawOptions[k];
+    const colon = o.id.indexOf(':');
+    const prefix = colon >= 0 ? o.id.slice(0, colon) : o.id;
+    const pId = prefixToId.get(prefix) ?? 0;
+    const cId = cardIdFromOption(o.id);
+    const cardObj =
+      cId !== undefined && (visibleCards.has(cId) || prefix === 'top' || prefix === 'bottom' || prefix === 'pick')
+        ? g.cards[cId]
+        : undefined;
+    const targetAbs = targetSeatFromOption(o.id, o.label, n, g.players);
+    const tRel = relSeat(targetAbs, seat, n);
+
+    let symId = 0;
+    let isOpenPoolHero = false;
+    if (prefix === 'hero') symId = lookupSymbolId(o.id.slice(5));
+    else if (prefix === 'pick-general') {
+      if (!o.label.startsWith('暗将')) {
+        symId = lookupSymbolId(o.label.trim());
+        isOpenPoolHero = true;
+      }
+    } else if (prefix === 'skill') symId = lookupSymbolId(o.id.slice(6));
+    else if (cardObj) symId = lookupSymbolId(cardObj.name);
+    else {
+      const head = o.label.split(/[ ·：（(]/)[0];
+      symId = lookupSymbolId(head);
+    }
+
+    const iBase = oiOff + k * OPT_INT_DIM;
+    const fBase = ofOff + k * OPT_FLOAT_DIM;
+    oi[iBase + 0] = pId;
+    oi[iBase + 1] = cardObj ? (cardNameToId.get(cardObj.name) ?? 0) : 0;
+    oi[iBase + 2] = cardObj ? (suitToId.get(cardObj.suit) ?? 0) : 0;
+    oi[iBase + 3] = cardObj ? cardObj.rank : 0;
+    oi[iBase + 4] = tRel;
+    oi[iBase + 5] = symId;
+    oi[iBase + 6] = promptType;
+
+    const blocked = hasEnd && o.id !== 'end' && blockedPlayOpts && blockedPlayOpts.has(o.id);
+    of[fBase + 0] = blocked ? 0 : 1;
+    if (!blocked) validCount++;
+    of[fBase + 1] = CONSERVATIVE_PREFIXES.has(prefix) ? 1 : 0;
+    of[fBase + 2] = cardObj && AGGRESSIVE_CARDS.has(cardObj.name) ? 1 : 0;
+    of[fBase + 3] = cardObj && DEFENSIVE_CARDS.has(cardObj.name) ? 1 : 0;
+
+    if (targetAbs !== undefined && targetAbs >= 0 && targetAbs < n) {
+      const tPlayer = g.players[targetAbs];
+      const sameSide = tPlayer.role === selfP.role;
+      of[fBase + 4] = sameSide ? 1 : 0;
+      of[fBase + 5] = sameSide ? 0 : 1;
+      of[fBase + 6] = isCommander(targetAbs) || (tPlayer.alive && tPlayer.hp <= 1) ? 1 : 0;
+    }
+    of[fBase + 7] = isOpenPoolHero ? 1 : 0;
+  }
+  if (validCount === 0 && numOpts > 0) {
+    for (let k = 0; k < numOpts; k++) of[ofOff + k * OPT_FLOAT_DIM + 0] = 1;
+  }
+
+  bufs.seats[envIdx] = seat;
+  bufs.numOptions[envIdx] = numOpts;
+
+  // --- 6. Privileged Critic (training only) ---
+  const trOff = envIdx * MAX_SEATS;
+  const omOff = envIdx * MAX_SEATS * OMNI_SEAT_FLOAT_DIM;
+  bufs.trueRoles.fill(-1, trOff, trOff + MAX_SEATS);
+  bufs.omniSeatFloats.fill(0, omOff, omOff + MAX_SEATS * OMNI_SEAT_FLOAT_DIM);
+
+  if (includePrivileged) {
+    for (let rel = 0; rel < n; rel++) {
+      const abs = (seat + rel) % n;
+      const gp = g.players[abs];
+      const rIdx = gp.role === '暖色' ? 0 : gp.role === '冷色' ? 1 : -1;
+      bufs.trueRoles[trOff + rel] = rIdx;
+      const base = omOff + rel * OMNI_SEAT_FLOAT_DIM;
+      if (rIdx >= 0) bufs.omniSeatFloats[base + rIdx] = 1;
+      bufs.omniSeatFloats[base + 2] = isCommander(abs) ? 1 : 0;
+      bufs.omniSeatFloats[base + 3] = isDuel && comp ? clamp01((comp.lineup[abs]?.length ?? 0) / 2) : 0;
+      let slash = 0, dodge = 0, peach = 0, nullify = 0, trick = 0, equip = 0, redC = 0, blackC = 0;
+      for (let k = 0; k < gp.hand.length; k++) {
+        const c = g.cards[gp.hand[k]];
+        const t = cardMeta[c.name]?.type;
+        if (c.name === '杀' || c.name === '火杀' || c.name === '雷杀') slash++;
+        else if (c.name === '闪') dodge++;
+        else if (c.name === '桃') peach++;
+        else if (c.name === '无懈可击') nullify++;
+        if (t === '锦囊' || t === '延时') trick++;
+        if (t === '武器' || t === '防具' || t === '+1马' || t === '-1马') equip++;
+        if (c.suit === '红桃' || c.suit === '方块') redC++;
+        else blackC++;
+      }
+      bufs.omniSeatFloats[base + 4] = clamp01(slash / 4);
+      bufs.omniSeatFloats[base + 5] = clamp01(dodge / 4);
+      bufs.omniSeatFloats[base + 6] = clamp01(peach / 3);
+      bufs.omniSeatFloats[base + 7] = clamp01(nullify / 2);
+      bufs.omniSeatFloats[base + 8] = clamp01(trick / 4);
+      bufs.omniSeatFloats[base + 9] = clamp01(equip / 4);
+      bufs.omniSeatFloats[base + 10] = clamp01(redC / 6);
+      bufs.omniSeatFloats[base + 11] = clamp01(blackC / 6);
+    }
+  }
+
+  return { seat, numOptions: numOpts, optionIds };
+}
+
 export function encodeAnyDecisionInto(
   g: Game,
   bufs: BinaryBatchBuffers,
@@ -817,12 +1248,15 @@ export function encodeAnyDecisionInto(
   if (g.mode === 'kingdoms') {
     return encodeKingdomDecisionInto(g, bufs, envIdx, includePrivileged, blockedPlayOpts);
   }
+  if (isCompetitiveMode(g.mode)) {
+    return encodeCompetitiveDecisionInto(g, bufs, envIdx, includePrivileged, blockedPlayOpts);
+  }
   return encodeDecisionInto(g, bufs, envIdx, includePrivileged, blockedPlayOpts);
 }
 
 /** Convenience single-step wrapper returning plain arrays (used by tests, collect-bc, and HTTP /decide). */
 export function encodeDecision(g: Game, includePrivileged = false): EncodedStep {
-  const buf = g.mode === 'kingdoms' ? singleKgBuf : singleBuf;
+  const buf = g.mode === 'kingdoms' ? singleKgBuf : isCompetitiveMode(g.mode) ? singleCompBuf : singleBuf;
   const { seat, numOptions, optionIds } = encodeAnyDecisionInto(g, buf, 0, includePrivileged);
   const out: EncodedStep = {
     seat,
@@ -849,6 +1283,13 @@ export function kingdomWinReward(g: Game, seat: number, winner: string | null): 
   const side = p.role || (p.kingdom ? (kingdomHero(p.kingdom.head)?.faction ?? '') : '');
   if (!side) return 0;
   if (side === winner) return side.startsWith('野心家') ? 1.5 : 1.0;
+  return -1.0;
+}
+
+export function competitiveWinReward(role: string, winner: string | null): number {
+  if (!winner || winner === '和局') return 0;
+  const winSide = winner.replace(/胜利$/, '');
+  if (role === winSide) return 1.0;
   return -1.0;
 }
 

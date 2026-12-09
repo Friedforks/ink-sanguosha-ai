@@ -22,12 +22,20 @@ AI_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_ONNX = Path(os.environ.get("INK_ONNX_PATH", str(AI_DIR / "checkpoints" / "ink_policy.onnx")))
 DEFAULT_VOCAB = DEFAULT_ONNX.parent / "vocab.json"
 DEFAULT_MAPS = DEFAULT_ONNX.parent / "vocab_maps.json"
+STANDARD_ONNX = DEFAULT_ONNX.parent / "ink_policy_standard.onnx"
 MILITARY8_ONNX = DEFAULT_ONNX.parent / "ink_policy_military8.onnx"
 KINGDOMS_ONNX = DEFAULT_ONNX.parent / "ink_policy_kingdoms.onnx"
 KINGDOMS_VOCAB = DEFAULT_ONNX.parent / "vocab_kingdoms.json"
 KINGDOMS_MAPS = DEFAULT_ONNX.parent / "vocab_maps_kingdoms.json"
+DUEL1V1_ONNX = DEFAULT_ONNX.parent / "ink_policy_duel1v1.onnx"
+TEAM2V2_ONNX = DEFAULT_ONNX.parent / "ink_policy_team2v2.onnx"
+TEAM3V3_ONNX = DEFAULT_ONNX.parent / "ink_policy_team3v3.onnx"
+COMP_VOCAB = DEFAULT_ONNX.parent / "vocab_competitive.json"
+COMP_MAPS = DEFAULT_ONNX.parent / "vocab_maps_competitive.json"
 
-app = FastAPI(title="Ink Sanguosha RL Inference Server", version="4.1.0")
+ALL_ROUTES = ("standard", "identity", "military8", "kingdoms", "duel1v1", "team2v2", "team3v3")
+
+app = FastAPI(title="Ink Sanguosha RL Inference Server", version="5.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$|^https://[a-z0-9-]+\.trycloudflare\.com$",
@@ -64,34 +72,45 @@ DEFENSIVE_CARDS = {
 CARD_OPT_RE = re.compile(
     r"^(?:card|wusheng|longdan|qixi|guose|liuli|discard|axe|spear|add|top|bottom|recast|pick|visible):(\d+)$"
 )
-TARGET_SEAT_RE = re.compile(r"^(?:seat|target):(\d+)$")
+TARGET_SEAT_RE = re.compile(r"^(?:seat|target|unit|opening):(\d+)$")
 TAIL_NUM_RE = re.compile(r":(\d+)$")
 
 
-def get_runtime(model_key: str = "standard") -> tuple[ort.InferenceSession, dict[str, Any], dict[str, Any]]:
+def _route_files(model_key: str) -> tuple[str, Path, Path, Path]:
+    if model_key == "kingdoms" and KINGDOMS_ONNX.exists() and KINGDOMS_MAPS.exists():
+        return "kingdoms", KINGDOMS_ONNX, KINGDOMS_VOCAB, KINGDOMS_MAPS
+    if model_key == "duel1v1" and DUEL1V1_ONNX.exists() and COMP_MAPS.exists():
+        return "duel1v1", DUEL1V1_ONNX, COMP_VOCAB, COMP_MAPS
+    if model_key == "team2v2" and TEAM2V2_ONNX.exists() and COMP_MAPS.exists():
+        return "team2v2", TEAM2V2_ONNX, COMP_VOCAB, COMP_MAPS
+    if model_key == "team3v3" and TEAM3V3_ONNX.exists() and COMP_MAPS.exists():
+        return "team3v3", TEAM3V3_ONNX, COMP_VOCAB, COMP_MAPS
+    if model_key == "military8" and MILITARY8_ONNX.exists():
+        return "military8", MILITARY8_ONNX, DEFAULT_VOCAB, DEFAULT_MAPS
+    if model_key == "standard" and STANDARD_ONNX.exists():
+        return "standard", STANDARD_ONNX, DEFAULT_VOCAB, DEFAULT_MAPS
+    if model_key in ("identity", "standard"):
+        resolved = model_key if DEFAULT_ONNX.exists() and model_key == "identity" else ("identity" if DEFAULT_ONNX.exists() else model_key)
+        return resolved, DEFAULT_ONNX, DEFAULT_VOCAB, DEFAULT_MAPS
+    return "identity", DEFAULT_ONNX, DEFAULT_VOCAB, DEFAULT_MAPS
+
+
+def get_runtime(model_key: str = "identity") -> tuple[ort.InferenceSession, dict[str, Any], dict[str, Any]]:
     with _sess_lock:
-        if model_key not in _sessions:
-            if model_key == "kingdoms" and KINGDOMS_ONNX.exists() and KINGDOMS_MAPS.exists():
-                onnx_path, vocab_path, maps_path = KINGDOMS_ONNX, KINGDOMS_VOCAB, KINGDOMS_MAPS
-            elif model_key == "military8" and MILITARY8_ONNX.exists():
-                onnx_path, vocab_path, maps_path = MILITARY8_ONNX, DEFAULT_VOCAB, DEFAULT_MAPS
-            else:
-                model_key = "standard"
-                if model_key in _sessions:
-                    return _sessions[model_key], _vocabs[model_key], _maps_by_key[model_key]
-                onnx_path, vocab_path, maps_path = DEFAULT_ONNX, DEFAULT_VOCAB, DEFAULT_MAPS
+        resolved_key, onnx_path, vocab_path, maps_path = _route_files(model_key)
+        if resolved_key not in _sessions:
             if not onnx_path.exists():
                 raise HTTPException(status_code=503, detail=f"ONNX model not found at {onnx_path}")
-            _vocabs[model_key] = json.loads(vocab_path.read_text(encoding="utf-8"))
-            _maps_by_key[model_key] = json.loads(maps_path.read_text(encoding="utf-8")) if maps_path.exists() else {}
-            _sessions[model_key] = make_optimized_ort_session(onnx_path)
-            print(f"[ONNX] Loaded optimized model '{model_key}' from {onnx_path.name}", flush=True)
-        return _sessions[model_key], _vocabs[model_key], _maps_by_key[model_key]
+            _vocabs[resolved_key] = json.loads(vocab_path.read_text(encoding="utf-8"))
+            _maps_by_key[resolved_key] = json.loads(maps_path.read_text(encoding="utf-8")) if maps_path.exists() else {}
+            _sessions[resolved_key] = make_optimized_ort_session(onnx_path)
+            print(f"[ONNX] Loaded optimized model '{resolved_key}' from {onnx_path.name}", flush=True)
+        return _sessions[resolved_key], _vocabs[resolved_key], _maps_by_key[resolved_key]
 
 
 @app.on_event("startup")
 def _preload_models() -> None:
-    for key in ("standard", "military8", "kingdoms"):
+    for key in ALL_ROUTES:
         try:
             get_runtime(key)
         except Exception as exc:
@@ -157,6 +176,43 @@ def _classify_prompt(prompt: str) -> int:
     if "发动" in prompt or "是否" in prompt:
         return 9
     return 0
+
+
+def _is_known_identity_ally(self_role: str, target_role: str, same_seat: bool) -> bool:
+    if same_seat:
+        return True
+    if not self_role or not target_role:
+        return False
+    if self_role in ("主公", "忠臣"):
+        return target_role in ("主公", "忠臣")
+    if self_role == "反贼":
+        return target_role == "反贼"
+    return False
+
+
+def _is_known_identity_enemy(self_role: str, target_role: str, same_seat: bool) -> bool:
+    if same_seat or not self_role or not target_role:
+        return False
+    if self_role in ("主公", "忠臣"):
+        return target_role in ("反贼", "内奸")
+    if self_role == "反贼":
+        return target_role in ("主公", "忠臣")
+    if self_role == "内奸":
+        return True
+    return False
+
+
+def _fit_feed_to_session(feed: dict[str, np.ndarray], sess: ort.InferenceSession) -> dict[str, np.ndarray]:
+    """Ensure encoded tensor dims match loaded ONNX session inputs (supports both v2 and v3 checkpoints)."""
+    expected = {inp.name: inp.shape for inp in sess.get_inputs()}
+    out = {}
+    for k, arr in feed.items():
+        shp = expected.get(k)
+        if shp and len(shp) == arr.ndim and isinstance(shp[-1], int) and shp[-1] < arr.shape[-1]:
+            out[k] = arr[..., : shp[-1]].copy()
+        else:
+            out[k] = arr
+    return out
 
 
 def _encode_from_openai_payload(
@@ -246,7 +302,11 @@ def _encode_from_openai_payload(
     else:
         res = None
 
+    mode_str = str(table.get("mode", ""))
     is_kg = int(v.get("seatIntDim", 9)) >= 10
+    is_comp = (not is_kg) and (
+        int(v.get("seatFloatDim", 16)) >= 24 or mode_str in ("duel1v1", "team2v2", "team3v3")
+    )
     hero_faction = maps.get("heroFaction") or {}
     if is_kg:
         if "选择主将" in prompt or "选择同势力副将" in prompt:
@@ -262,6 +322,23 @@ def _encode_from_openai_payload(
     my_eff_side = self_role_str or my_priv_fac
     i_am_amb = is_kg and self_role_str.startswith("野心家")
 
+    comp = table.get("competition") if isinstance(table.get("competition"), dict) else {}
+    comp_rosters = comp.get("rosters") if isinstance(comp.get("rosters"), list) else []
+    comp_lineup = comp.get("lineup") if isinstance(comp.get("lineup"), list) else []
+    acted_set = set(comp.get("acted") or [])
+    is_duel = mode_str == "duel1v1"
+    is_3v3 = mode_str == "team3v3"
+
+    def _is_cmd(idx: int) -> bool:
+        return is_3v3 and idx in (1, 4)
+
+    def _reserves(idx: int) -> int:
+        if 0 <= idx < len(comp_rosters) and isinstance(comp_rosters[idx], dict) and "remaining" in comp_rosters[idx]:
+            return int(comp_rosters[idx].get("remaining") or 0)
+        if 0 <= idx < len(comp_lineup) and isinstance(comp_lineup[idx], list):
+            return len(comp_lineup[idx])
+        return 0
+
     # 1. Global features [40]
     gf = np.zeros((1, v["globalDim"]), dtype=np.float32)
     phase_str = str(table.get("phase", ""))
@@ -274,30 +351,25 @@ def _encode_from_openai_payload(
     alive_list = [i for i, p in enumerate(players) if p.get("alive")]
     alive_count = len(alive_list)
     gf[0, 12] = alive_count / max_seats
-    if is_kg:
-        my_f = roles.get(my_priv_fac)
-        if my_f is not None:
-            gf[0, 13 + my_f] = 1.0
-    else:
-        my_r = roles.get(self_role_str)
-        if my_r is not None:
-            gf[0, 13 + my_r] = 1.0
-    active_seat = table.get("active")
-    gf[0, 17] = 1.0 if active_seat == seat else 0.0
-    gf[0, 18] = rel_seat(active_seat) / max_seats
-    gf[0, 19] = 1.0 if res and res.get("phase") == "resolving" else 0.0
-    gf[0, 20] = 1.0 if res and res.get("source") == seat else 0.0
-    gf[0, 21] = 1.0 if res and res.get("currentTarget") == seat else 0.0
-    gf[0, 22] = 1.0 if res and res.get("counter") else 0.0
-    gf[0, 23] = prompt_type / 18.0
-    gf[0, 24] = 1.0 if i_am_amb else 0.0
 
     revealed_cnt = same_fac_rev = 0
     dead_reb = dead_loy = dead_ren = 0
     lord_hp_ratio = 0.0
-    for p in players:
+    ally_hp_sum = enemy_hp_sum = 0.0
+    unacted_allies = alive_allies = 0
+    for idx_p, p in enumerate(players):
         pr = str(p.get("role") or "")
-        if is_kg:
+        hp_val = float(max(0, int(p.get("hp", 0)))) if p.get("alive") else 0.0
+        if is_comp:
+            if pr and pr == self_role_str:
+                ally_hp_sum += hp_val
+                if p.get("alive"):
+                    alive_allies += 1
+                    if idx_p not in acted_set:
+                        unacted_allies += 1
+            else:
+                enemy_hp_sum += hp_val
+        elif is_kg:
             if pr:
                 revealed_cnt += 1
                 if my_priv_fac and pr == my_priv_fac:
@@ -312,15 +384,45 @@ def _encode_from_openai_payload(
                 dead_loy += 1
             elif pr == "内奸":
                 dead_ren += 1
-    amb_risk = is_kg and (not self_role_str) and bool(my_priv_fac) and (same_fac_rev + 1 > n / 2.0)
-    if is_kg:
+
+    if is_comp:
+        gf[0, 13] = 1.0 if self_role_str == "暖色" else 0.0
+        gf[0, 14] = 1.0 if self_role_str == "冷色" else 0.0
+        gf[0, 15] = 1.0 if is_duel else 0.0
+        gf[0, 16] = 1.0 if is_3v3 else 0.0
+    elif is_kg:
+        my_f = roles.get(my_priv_fac)
+        if my_f is not None:
+            gf[0, 13 + my_f] = 1.0
+    else:
+        my_r = roles.get(self_role_str)
+        if my_r is not None:
+            gf[0, 13 + my_r] = 1.0
+
+    active_seat = table.get("active")
+    gf[0, 17] = 1.0 if active_seat == seat else 0.0
+    gf[0, 18] = rel_seat(active_seat) / max_seats
+    gf[0, 19] = 1.0 if res and res.get("phase") == "resolving" else 0.0
+    gf[0, 20] = 1.0 if res and res.get("source") == seat else 0.0
+    gf[0, 21] = 1.0 if res and res.get("currentTarget") == seat else 0.0
+    gf[0, 22] = 1.0 if res and res.get("counter") else 0.0
+    gf[0, 23] = prompt_type / 18.0
+    if is_comp:
+        gf[0, 24] = 1.0 if _is_cmd(seat) else 0.0
+        gf[0, 25] = _clamp01(_reserves(seat) / 2.0) if is_duel else 0.0
+        gf[0, 26] = _clamp01(_reserves(1 - seat) / 2.0) if is_duel and n >= 2 else 0.0
+        gf[0, 27] = (unacted_allies / alive_allies) if alive_allies > 0 else 0.0
+    elif is_kg:
+        gf[0, 24] = 1.0 if i_am_amb else 0.0
         gf[0, 25] = (revealed_cnt / n) if n > 0 else 0.0
         gf[0, 26] = (same_fac_rev / n) if n > 0 else 0.0
         gf[0, 27] = 1.0 if revealed_cnt > 0 else 0.0
     else:
+        gf[0, 24] = 1.0 if decision.get("privateResponse") else 0.0
         gf[0, 25] = dead_reb / 4.0
         gf[0, 26] = dead_loy / 2.0
         gf[0, 27] = float(dead_ren)
+    amb_risk = is_kg and (not self_role_str) and bool(my_priv_fac) and (same_fac_rev + 1 > n / 2.0)
 
     # Extract public events & discard card counts from history.timeline or history list
     hist_raw = table.get("history")
@@ -374,14 +476,25 @@ def _encode_from_openai_payload(
     gf[0, 33] = _clamp01(d_ctrl / 11.0)
     gf[0, 34] = _clamp01(d_ind / 3.0)
     gf[0, 35] = _clamp01(d_draw2 / (6.0 if is_kg else 4.0))
+    has_xbow = self_p.get("hero") == "张飞" or any(c.get("name") == "诸葛连弩" for c in _card_list(self_p.get("equip")))
+    turn_slashes = float((table.get("turn") or {}).get("slashes") or 0) if active_seat == seat else 0.0
     if is_kg:
         gf[0, 36] = 1.0 if self_kg.get("headShown") else 0.0
         gf[0, 37] = 1.0 if self_kg.get("deputyShown") else 0.0
         gf[0, 38] = _clamp01((alive_count - 1) / 7.0)
         gf[0, 39] = 1.0 if amb_risk else 0.0
+    elif is_comp:
+        gf[0, 36] = _clamp01(turn_slashes / 3.0)
+        gf[0, 37] = 1.0 if has_xbow else 0.0
+        gf[0, 38] = _clamp01((alive_count - 1) / 5.0)
+        if is_3v3 and n >= 5:
+            my_cmd = 1 if seat < 3 else 4
+            en_cmd = 5 - my_cmd
+            gf[0, 39] = _clamp01(0.5 + (float(players[my_cmd].get("hp", 0)) - float(players[en_cmd].get("hp", 0))) / 10.0)
+        else:
+            gf[0, 39] = _clamp01(0.5 + (ally_hp_sum - enemy_hp_sum) / 10.0)
     else:
-        gf[0, 36] = 0.0
-        has_xbow = self_p.get("hero") == "张飞" or any(c.get("name") == "诸葛连弩" for c in _card_list(self_p.get("equip")))
+        gf[0, 36] = _clamp01(turn_slashes / 3.0)
         gf[0, 37] = 1.0 if has_xbow else 0.0
         gf[0, 38] = _clamp01((alive_count - 1) / 4.0)
         gf[0, 39] = lord_hp_ratio
@@ -434,6 +547,10 @@ def _encode_from_openai_payload(
             si[0, rel, 1] = vis_fac_id
             si[0, rel, 2] = vis_fac_id
             si[0, rel, 9] = int(hero_to_id.get(vis_dep, 0))
+        elif is_comp:
+            si[0, rel, 0] = int(hero_to_id.get(str(p.get("hero", "")), 0))
+            si[0, rel, 1] = int(factions.get(str(p.get("faction", "")), 0))
+            si[0, rel, 2] = 1 if pr == "暖色" else (2 if pr == "冷色" else 0)
         else:
             si[0, rel, 0] = int(hero_to_id.get(str(p.get("hero", "")), 0))
             si[0, rel, 1] = int(factions.get(str(p.get("faction", "")), 0))
@@ -480,6 +597,27 @@ def _encode_from_openai_payload(
             is_enemy = (rel != 0) and bool(pr) and (i_am_amb or pr.startswith("野心家") or (bool(my_eff_side) and pr != my_eff_side))
             sf[0, rel, 18] = 1.0 if is_ally else 0.0
             sf[0, rel, 19] = 1.0 if is_enemy else 0.0
+        elif is_comp and v["seatFloatDim"] >= 24:
+            is_ally = bool(pr) and (pr == self_role_str)
+            sf[0, rel, 16] = 1.0 if is_ally else 0.0
+            sf[0, rel, 17] = 0.0 if is_ally else 1.0
+            sf[0, rel, 18] = 1.0 if _is_cmd(abs_s) else 0.0
+            sf[0, rel, 19] = 1.0 if abs_s in acted_set else 0.0
+            sf[0, rel, 20] = _clamp01(_reserves(abs_s) / 2.0) if is_duel else 0.0
+            mate_cards = _card_list(p.get("hand")) if (abs_s != seat and is_ally and alive) else []
+            if mate_cards:
+                a_slash = a_dodge = a_save = 0
+                for mc in mate_cards:
+                    mn = str(mc.get("name", ""))
+                    if mn in ("杀", "火杀", "雷杀"):
+                        a_slash += 1
+                    elif mn == "闪":
+                        a_dodge += 1
+                    elif mn in ("桃", "无懈可击"):
+                        a_save += 1
+                sf[0, rel, 21] = _clamp01(a_slash / 4.0)
+                sf[0, rel, 22] = _clamp01(a_dodge / 4.0)
+                sf[0, rel, 23] = _clamp01(a_save / 4.0)
 
     # 3. Own hand [1, 16, 4]
     hi = np.zeros((1, max_hand, v["handIntDim"]), dtype=np.int64)
@@ -494,7 +632,11 @@ def _encode_from_openai_payload(
     for c in my_hand:
         if isinstance(c.get("id"), int):
             card_lookup[c["id"]] = c
-    for p in players:
+    for idx_p, p in enumerate(players):
+        if is_comp and idx_p != seat and str(p.get("role") or "") == self_role_str:
+            for c in _card_list(p.get("hand")):
+                if isinstance(c.get("id"), int):
+                    card_lookup[c["id"]] = c
         for z in ("equip", "judge"):
             for c in _card_list(p.get(z)):
                 if isinstance(c.get("id"), int):
@@ -558,10 +700,17 @@ def _encode_from_openai_payload(
                             target_abs = pi
                             break
 
+        is_open_pool_hero = False
         if prefix == "kgHero":
             sym_id = lookup_sym(oid[7:])
         elif prefix == "hero":
             sym_id = lookup_sym(oid[5:])
+        elif is_comp and prefix == "pick-general":
+            if not lbl.startswith("暗将"):
+                sym_id = lookup_sym(lbl.strip())
+                is_open_pool_hero = True
+            else:
+                sym_id = 0
         elif inner_oid.startswith("skill:"):
             sym_id = lookup_sym(inner_oid[6:])
         elif c_obj:
@@ -584,6 +733,31 @@ def _encode_from_openai_payload(
         of[0, k, 1] = 1.0 if prefix in CONSERVATIVE_PREFIXES else 0.0
         of[0, k, 2] = 1.0 if c_obj and c_obj.get("name") in AGGRESSIVE_CARDS else 0.0
         of[0, k, 3] = 1.0 if c_obj and c_obj.get("name") in DEFENSIVE_CARDS else 0.0
+        if v["optFloatDim"] >= 8:
+            if target_abs is not None and 0 <= target_abs < n:
+                tp = players[target_abs]
+                tr_role = str(tp.get("role") or "")
+                if is_comp:
+                    same_side = bool(tr_role) and (tr_role == self_role_str)
+                    of[0, k, 4] = 1.0 if same_side else 0.0
+                    of[0, k, 5] = 0.0 if same_side else 1.0
+                    of[0, k, 6] = 1.0 if _is_cmd(target_abs) or (tp.get("alive") and float(tp.get("hp", 0)) <= 1) else 0.0
+                elif is_kg:
+                    is_t_ally = (target_abs == seat) or ((not i_am_amb) and bool(my_eff_side) and (not amb_risk) and tr_role == my_eff_side)
+                    is_t_enemy = (target_abs != seat) and bool(tr_role) and (i_am_amb or tr_role.startswith("野心家") or (bool(my_eff_side) and tr_role != my_eff_side))
+                    of[0, k, 4] = 1.0 if is_t_ally else 0.0
+                    of[0, k, 5] = 1.0 if is_t_enemy else 0.0
+                    of[0, k, 6] = 1.0 if tp.get("alive") and float(tp.get("hp", 0)) <= 1 else 0.0
+                else:
+                    of[0, k, 4] = 1.0 if _is_known_identity_ally(self_role_str, tr_role, target_abs == seat) else 0.0
+                    of[0, k, 5] = 1.0 if _is_known_identity_enemy(self_role_str, tr_role, target_abs == seat) else 0.0
+                    of[0, k, 6] = 1.0 if tp.get("alive") and float(tp.get("hp", 0)) <= 1 else 0.0
+            if is_comp:
+                of[0, k, 7] = 1.0 if is_open_pool_hero else 0.0
+            elif not is_kg:
+                self_hp = float(self_p.get("hp", 0))
+                self_max = float(self_p.get("maxHp", 0))
+                of[0, k, 7] = 1.0 if (self_hp < self_max and c_obj and c_obj.get("name") == "桃") else 0.0
 
     if valid_cnt == 0 and raw_opts:
         for k in range(len(raw_opts)):
@@ -639,11 +813,15 @@ class DecideRequest(BaseModel):
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "4.0.0",
+        "version": "5.0.0",
         "models": {
-            "standard": DEFAULT_ONNX.exists(),
+            "standard": STANDARD_ONNX.exists(),
+            "identity": DEFAULT_ONNX.exists(),
             "military8": MILITARY8_ONNX.exists(),
             "kingdoms": KINGDOMS_ONNX.exists(),
+            "duel1v1": DUEL1V1_ONNX.exists(),
+            "team2v2": TEAM2V2_ONNX.exists(),
+            "team3v3": TEAM3V3_ONNX.exists(),
         },
         "online_learning": _online_learner.stats(),
         "model_exists": DEFAULT_ONNX.exists(),
@@ -670,27 +848,38 @@ def admin_reload(route_key: str) -> dict[str, Any]:
     return {"ok": True, "reloaded": route_key, "inputs": [i.name for i in sess.get_inputs()]}
 
 
+def _select_route_key(table: dict[str, Any]) -> str:
+    mode_str = str(table.get("mode", "")).strip()
+    n_players = len(table.get("players") or [])
+    if mode_str == "kingdoms" and KINGDOMS_ONNX.exists() and KINGDOMS_MAPS.exists():
+        return "kingdoms"
+    if mode_str == "duel1v1" and DUEL1V1_ONNX.exists() and COMP_MAPS.exists():
+        return "duel1v1"
+    if mode_str == "team2v2" and TEAM2V2_ONNX.exists() and COMP_MAPS.exists():
+        return "team2v2"
+    if mode_str == "team3v3" and TEAM3V3_ONNX.exists() and COMP_MAPS.exists():
+        return "team3v3"
+    if (mode_str == "military8" or n_players >= 6) and MILITARY8_ONNX.exists():
+        return "military8"
+    if mode_str == "standard" and STANDARD_ONNX.exists():
+        return "standard"
+    return "identity"
+
+
 def _decide_from_table_and_decision(
     table: dict[str, Any],
     decision: dict[str, Any],
     correction: Any = None,
 ) -> tuple[str, str]:
-    """Shared 3-mode auto-routed pure-RL inference + diverse drafting + live online learning."""
+    """Shared 7-mode auto-routed pure-RL inference + diverse drafting + live online learning."""
     raw_options = decision.get("options") or []
-    mode_str = str(table.get("mode", ""))
-    n_players = len(table.get("players") or [])
-    if mode_str == "kingdoms" and KINGDOMS_ONNX.exists() and KINGDOMS_MAPS.exists():
-        route_key = "kingdoms"
-    elif (mode_str == "military8" or n_players >= 6) and MILITARY8_ONNX.exists():
-        route_key = "military8"
-    else:
-        route_key = "standard"
+    route_key = _select_route_key(table)
 
     try:
         sess, v_spec, maps = get_runtime(route_key)
         max_opts = int(v_spec["maxOptions"])
         is_hero_draft = len(raw_options) > 1 and all(
-            str(o.get("id", "")).startswith(("hero:", "kgHero:")) for o in raw_options[:4]
+            str(o.get("id", "")).startswith(("hero:", "kgHero:", "pick-general:")) for o in raw_options[:4]
         )
 
         if is_hero_draft:
@@ -699,15 +888,16 @@ def _decide_from_table_and_decision(
             all_ids: list[str] = []
             all_logits: list[float] = []
             if len(encs) == 1:
-                logits, _ = sess.run(None, encs[0]["feed"])
+                logits, _ = sess.run(None, _fit_feed_to_session(encs[0]["feed"], sess))
                 c_ids = encs[0]["optionIds"]
                 all_ids.extend(c_ids)
                 all_logits.extend(logits[0, : len(c_ids)].astype(np.float64).tolist())
             else:
                 try:
+                    fitted_list = [_fit_feed_to_session(e["feed"], sess) for e in encs]
                     batched_feed = {
-                        k: np.concatenate([e["feed"][k] for e in encs], axis=0)
-                        for k in encs[0]["feed"]
+                        k: np.concatenate([f[k] for f in fitted_list], axis=0)
+                        for k in fitted_list[0]
                     }
                     logits, _ = sess.run(None, batched_feed)
                     for ci, e in enumerate(encs):
@@ -716,7 +906,7 @@ def _decide_from_table_and_decision(
                         all_logits.extend(logits[ci, : len(c_ids)].astype(np.float64).tolist())
                 except Exception:
                     for e in encs:
-                        logits, _ = sess.run(None, e["feed"])
+                        logits, _ = sess.run(None, _fit_feed_to_session(e["feed"], sess))
                         c_ids = e["optionIds"]
                         all_ids.extend(c_ids)
                         all_logits.extend(logits[0, : len(c_ids)].astype(np.float64).tolist())
@@ -740,13 +930,14 @@ def _decide_from_table_and_decision(
             choice = all_ids[chosen_idx]
         else:
             enc = _encode_from_openai_payload(table, decision, maps)
+            fitted_feed = _fit_feed_to_session(enc["feed"], sess)
             option_ids: list[str] = enc["optionIds"]
             if len(option_ids) == 1:
                 choice = option_ids[0]
                 idx = 0
                 old_logp = 0.0
             else:
-                logits, _ = sess.run(None, enc["feed"])
+                logits, _ = sess.run(None, fitted_feed)
                 valid_logits = logits[0, : len(option_ids)].astype(np.float64)
                 idx = int(np.argmax(valid_logits))
                 choice = option_ids[idx]
@@ -777,7 +968,7 @@ def _decide_from_table_and_decision(
                     route_key=route_key,
                     seat=seat_num,
                     table=table,
-                    feed=enc["feed"],
+                    feed=fitted_feed,
                     action_idx=idx,
                     old_logp=old_logp,
                     choice_id=choice,

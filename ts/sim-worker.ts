@@ -5,13 +5,14 @@ import { act, createGame } from '../../ink-sanguosha/game/engine';
 import type { Game } from '../../ink-sanguosha/game/types';
 import {
   allocBatchBuffers,
+  competitiveWinReward,
   encodeAnyDecisionInto,
   kingdomWinReward,
   roleWinReward,
   type BinaryBatchBuffers,
 } from './featurizer';
 import { chooseHeuristicOption } from './heuristic';
-import { KINGDOM_VOCAB_SPEC, VOCAB_SPEC } from './vocab';
+import { isCompetitiveMode, vocabSpecForMode } from './vocab';
 
 type SeatPolicy = 'rl' | 'opp' | 'heuristic' | 'random';
 
@@ -22,6 +23,7 @@ interface EnvSlot {
   steps: number;
   maxSteps: number;
   prevHp: number[];
+  prevReserves: number[];
   shapingWeight: number;
   pendingReward: number[];
   cancelTurn: number;
@@ -34,7 +36,7 @@ interface EnvSlot {
 interface Config {
   numEnvs: number;
   numPlayers: number;
-  ruleset: Ruleset;
+  ruleset: Ruleset | 'mixed';
   mode: TableMode;
   seedBase: number;
   shapingWeight: number;
@@ -54,8 +56,9 @@ let cfg: Config = {
 };
 
 let seedCounter = 1;
+let epCounter = 0;
 const envs: EnvSlot[] = [];
-let batchBufs: BinaryBatchBuffers = allocBatchBuffers(1);
+let batchBufs: BinaryBatchBuffers = allocBatchBuffers(1, 'identity');
 
 function nextSeed(): number {
   seedCounter = (Math.imul(seedCounter, 1664525) + 1013904223) >>> 0;
@@ -70,20 +73,30 @@ function makeNames(n: number): string[] {
   return Array.from({ length: n }, (_, i) => 'P' + (i + 1));
 }
 
-function makePolicies(): SeatPolicy[] {
+function makePolicies(episodeIdx: number): SeatPolicy[] {
   const p = [...cfg.seatPolicies];
   while (p.length < cfg.numPlayers) p.push('rl');
   p.length = cfg.numPlayers;
   if (cfg.randomizePolicies) {
-    for (let i = p.length - 1; i > 0; i--) {
-      const j = nextRandInt(i + 1);
-      [p[i], p[j]] = [p[j], p[i]];
+    if (cfg.mode === 'team2v2' || cfg.mode === 'team3v3') {
+      // Flip sides cleanly between warm & cold so team composition stays intact
+      if (episodeIdx % 2 === 1) {
+        p.reverse();
+      }
+    } else {
+      for (let i = p.length - 1; i > 0; i--) {
+        const j = nextRandInt(i + 1);
+        [p[i], p[j]] = [p[j], p[i]];
+      }
     }
   }
   return p;
 }
 
 function isSameTeam(g: Game, s1: number, s2: number): boolean {
+  if (isCompetitiveMode(g.mode)) {
+    return g.players[s1].role === g.players[s2].role;
+  }
   if (g.mode === 'kingdoms') {
     const p1 = g.players[s1], p2 = g.players[s2];
     const side1 = p1.role || (p1.kingdom ? (kingdomHero(p1.kingdom.head)?.faction ?? '') : '');
@@ -97,16 +110,26 @@ function isSameTeam(g: Game, s1: number, s2: number): boolean {
   return false;
 }
 
+function getReserves(g: Game): number[] {
+  if (g.mode === 'duel1v1' && g.competition) {
+    return g.players.map((_, idx) => g.competition!.lineup[idx]?.length ?? 0);
+  }
+  return g.players.map(() => 0);
+}
+
 function createSlot(id: number): EnvSlot {
-  const g = createGame(makeNames(cfg.numPlayers), nextSeed(), cfg.ruleset, 'random', cfg.mode);
-  const maxSteps = cfg.numPlayers >= 7 || cfg.mode === 'kingdoms' ? 2800 : 1400;
+  const ep = epCounter++;
+  const rs: Ruleset = cfg.ruleset === 'mixed' ? (ep % 2 === 0 ? 'all' : 'standard') : cfg.ruleset;
+  const g = createGame(makeNames(cfg.numPlayers), nextSeed(), rs, 'random', cfg.mode);
+  const maxSteps = cfg.numPlayers >= 7 || cfg.mode === 'kingdoms' ? 2800 : cfg.mode === 'team3v3' ? 1800 : 1400;
   return {
     id,
     game: g,
-    policies: makePolicies(),
+    policies: makePolicies(ep),
     steps: 0,
     maxSteps,
     prevHp: g.players.map((p) => p.hp),
+    prevReserves: getReserves(g),
     shapingWeight: cfg.shapingWeight,
     pendingReward: new Array<number>(cfg.numPlayers).fill(0),
     cancelTurn: -1,
@@ -121,19 +144,34 @@ function applyShaping(slot: EnvSlot, actorSeat: number) {
   if (slot.shapingWeight <= 0) return;
   const g = slot.game;
   const isKg = g.mode === 'kingdoms';
+  const is3v3 = g.mode === 'team3v3';
+  const isDuel = g.mode === 'duel1v1';
   const actorRole = g.players[actorSeat].role;
+
+  if (isDuel && g.competition) {
+    const curRes = getReserves(g);
+    for (let i = 0; i < 2; i++) {
+      const lost = slot.prevReserves[i] - curRes[i];
+      if (lost > 0) {
+        slot.pendingReward[actorSeat] += slot.shapingWeight * (i === actorSeat ? -0.25 : 0.25) * lost;
+      }
+      slot.prevReserves[i] = curRes[i];
+    }
+  }
+
   for (let i = 0; i < g.players.length; i++) {
     const diff = g.players[i].hp - slot.prevHp[i];
     slot.prevHp[i] = g.players[i].hp;
     if (diff === 0 || i === actorSeat) continue;
     const same = isSameTeam(g, actorSeat, i);
+    const cmdMult = is3v3 && (i === 1 || i === 4) ? 2.8 : 1.0;
     if (diff < 0) {
-      const allyPen = isKg ? -0.12 : (actorRole === '忠臣' && g.players[i].role === '主公' ? -0.14 : -0.07);
-      const enemyBonus = !isKg && actorRole === '忠臣' && g.players[i].role === '反贼' ? 0.045 : 0.03;
+      const allyPen = isKg ? -0.12 : (actorRole === '忠臣' && g.players[i].role === '主公' ? -0.14 : -0.07) * cmdMult;
+      const enemyBonus = (!isKg && actorRole === '忠臣' && g.players[i].role === '反贼' ? 0.045 : 0.03) * cmdMult;
       slot.pendingReward[actorSeat] += slot.shapingWeight * (same ? allyPen : enemyBonus) * -diff;
     } else {
-      const allyHeal = !isKg && actorRole === '忠臣' && g.players[i].role === '主公' ? 0.07 : 0.035;
-      slot.pendingReward[actorSeat] += slot.shapingWeight * (same ? allyHeal : -0.035) * diff;
+      const allyHeal = (!isKg && actorRole === '忠臣' && g.players[i].role === '主公' ? 0.07 : 0.035) * cmdMult;
+      slot.pendingReward[actorSeat] += slot.shapingWeight * (same ? allyHeal : -0.035 * cmdMult) * diff;
     }
   }
 }
@@ -167,7 +205,11 @@ function advanceUntilRL(slot: EnvSlot, envIdx: number, completed: CompletedEpiso
         }),
         policies: [...slot.policies],
         rewards: g.players.map((p, idx) =>
-          g.mode === 'kingdoms' ? kingdomWinReward(g, idx, winner) : roleWinReward(p.role, winner),
+          g.mode === 'kingdoms'
+            ? kingdomWinReward(g, idx, winner)
+            : isCompetitiveMode(g.mode)
+              ? competitiveWinReward(p.role, winner)
+              : roleWinReward(p.role, winner),
         ),
       });
       const fresh = createSlot(slot.id);
@@ -175,6 +217,7 @@ function advanceUntilRL(slot: EnvSlot, envIdx: number, completed: CompletedEpiso
       slot.policies = fresh.policies;
       slot.steps = 0;
       slot.prevHp = fresh.prevHp;
+      slot.prevReserves = fresh.prevReserves;
       slot.pendingReward = fresh.pendingReward;
       slot.cancelTurn = -1;
       slot.cancelSeat = -1;
@@ -206,6 +249,7 @@ function advanceUntilRL(slot: EnvSlot, envIdx: number, completed: CompletedEpiso
       choiceId = opts[nextRandInt(opts.length)].id;
     }
     for (let k = 0; k < g.players.length; k++) slot.prevHp[k] = g.players[k].hp;
+    slot.prevReserves = getReserves(g);
     try {
       act(g, seat, g.decision.id, choiceId);
     } catch {
@@ -220,10 +264,6 @@ function viewBytes(arr: ArrayBufferView): Buffer {
   return Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength);
 }
 
-/**
- * Framed binary response:
- *   [4B LE metaJsonLen][metaJson UTF-8][4B LE binPayloadLen][contiguous typed arrays...]
- */
 function writeFramedResponse(meta: unknown, includeBinary: boolean): void {
   const metaBuf = Buffer.from(JSON.stringify(meta), 'utf8');
   if (!includeBinary) {
@@ -256,17 +296,10 @@ function writeFramedResponse(meta: unknown, includeBinary: boolean): void {
   process.stdout.write(Buffer.concat([hdr, metaBuf, ...parts]));
 }
 
-/**
- * Framed binary request protocol from Python:
- *   [1B cmd][4B LE payloadLen][payload bytes]
- *   cmd 1 = JSON control ('init' | 'set_config' | 'close')
- *   cmd 2 = fast binary 'step' (payload = Int32Array of length numEnvs)
- */
 let rxBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
 
 function handleFrame(cmd: number, payload: Buffer): void {
   if (cmd === 2) {
-    // Fast binary step
     const completed: CompletedEpisode[] = [];
     for (let i = 0; i < envs.length; i++) {
       const slot = envs[i];
@@ -286,6 +319,7 @@ function handleFrame(cmd: number, payload: Buffer): void {
           slot.lastPlayOptId = null;
         }
         for (let k = 0; k < g.players.length; k++) slot.prevHp[k] = g.players[k].hp;
+        slot.prevReserves = getReserves(g);
         try {
           act(g, seat, g.decision.id, chosenId);
         } catch {
@@ -317,9 +351,9 @@ function handleFrame(cmd: number, payload: Buffer): void {
       randomizePolicies: msg.randomizePolicies ?? false,
     };
     seedCounter = cfg.seedBase >>> 0 || 1;
+    epCounter = 0;
     envs.length = 0;
-    const isKg = mode === 'kingdoms';
-    batchBufs = allocBatchBuffers(cfg.numEnvs, isKg);
+    batchBufs = allocBatchBuffers(cfg.numEnvs, mode);
     const completed: CompletedEpisode[] = [];
     for (let i = 0; i < cfg.numEnvs; i++) {
       const slot = createSlot(i);
@@ -327,7 +361,7 @@ function handleFrame(cmd: number, payload: Buffer): void {
       batchBufs.shapingRewards[i] = 0;
       advanceUntilRL(slot, i, completed);
     }
-    writeFramedResponse({ vocab: isKg ? KINGDOM_VOCAB_SPEC : VOCAB_SPEC, completed }, true);
+    writeFramedResponse({ vocab: vocabSpecForMode(mode), completed }, true);
     return;
   }
 

@@ -56,7 +56,12 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("ink-sanguosha-ai/checkpoints/bc_latest.pt"))
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=512)
-    parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--belief-coef", type=float, default=0.5)
+    parser.add_argument("--d-model", type=int, default=256)
+    parser.add_argument("--nhead", type=int, default=8)
+    parser.add_argument("--num-layers", type=int, default=4)
+    parser.add_argument("--no-cand-attn", action="store_true")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -67,10 +72,19 @@ def main() -> None:
 
     # 95% train / 5% val split
     split = int(n * 0.95)
-    net = InkTransformerNet(vocab).to(device)
+    net = InkTransformerNet(
+        vocab,
+        d_model=args.d_model,
+        nhead=args.nhead,
+        num_layers=args.num_layers,
+        cand_attn=not args.no_cand_attn,
+    ).to(device)
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    use_scaler = device.type == "cuda" and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     def to_batch(indices: np.ndarray) -> dict[str, torch.Tensor]:
         return {
@@ -89,6 +103,8 @@ def main() -> None:
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(42)
+    best_val_loss = float("inf")
+    best_sd: dict[str, torch.Tensor] | None = None
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.perf_counter()
@@ -97,28 +113,46 @@ def main() -> None:
         tr_act_loss = tr_bel_loss = tr_val_loss = tr_acc = 0.0
         steps = 0
 
-        for start in range(0, split, args.batch_size):
+        for step_i, start in enumerate(range(0, split, args.batch_size)):
             idx = perm[start : start + args.batch_size]
             if len(idx) < 32:
                 continue
+            if epoch == 1 and step_i < 150:
+                warm = float(step_i + 1) / 150.0
+                for pg in optimizer.param_groups:
+                    pg["lr"] = args.lr * warm
             b = to_batch(idx)
             optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=device.type == "cuda"):
                 out = net(
                     b["global_feats"], b["seat_ints"], b["seat_floats"],
                     b["hand_ints"], b["event_ints"], b["opt_ints"], b["opt_floats"],
                     b["omni_seat_floats"],
                 )
                 act_loss = F.cross_entropy(out["logits"], b["actions"])
-                bel_loss, _, _ = compute_belief_loss_and_acc(out["role_logits"], b["true_roles"], b["seat_ints"])
                 val_loss = F.mse_loss(out["value"], b["value_targets"])
-                loss = act_loss + 0.5 * bel_loss + 0.5 * val_loss
+                valid_m = b["opt_floats"][:, :, 0] > 0.5
+                z_loss = 1e-4 * out["logits"][valid_m].pow(2).mean() if valid_m.any() else torch.zeros((), device=device)
+                if args.belief_coef > 0:
+                    bel_loss, _, _ = compute_belief_loss_and_acc(out["role_logits"], b["true_roles"], b["seat_ints"])
+                    loss = act_loss + args.belief_coef * bel_loss + 0.5 * val_loss + z_loss
+                else:
+                    bel_loss = torch.zeros((), device=device)
+                    loss = act_loss + 0.5 * val_loss + z_loss
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-            scaler.step(optimizer)
-            scaler.update()
+            if not torch.isfinite(loss):
+                continue
+
+            if use_scaler:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+                optimizer.step()
 
             tr_act_loss += float(act_loss.item())
             tr_bel_loss += float(bel_loss.item())
@@ -136,27 +170,38 @@ def main() -> None:
             for start in range(split, n, args.batch_size):
                 idx = np.arange(start, min(n, start + args.batch_size))
                 b = to_batch(idx)
-                out = net(
-                    b["global_feats"], b["seat_ints"], b["seat_floats"],
-                    b["hand_ints"], b["event_ints"], b["opt_ints"], b["opt_floats"],
-                    b["omni_seat_floats"],
-                )
-                val_act_loss += float(F.cross_entropy(out["logits"], b["actions"]).item())
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=device.type == "cuda"):
+                    out = net(
+                        b["global_feats"], b["seat_ints"], b["seat_floats"],
+                        b["hand_ints"], b["event_ints"], b["opt_ints"], b["opt_floats"],
+                        b["omni_seat_floats"],
+                    )
+                    v_ce = F.cross_entropy(out["logits"], b["actions"])
+                if not torch.isfinite(v_ce):
+                    continue
+                val_act_loss += float(v_ce.item())
                 val_acc += float((out["logits"].argmax(dim=-1) == b["actions"]).float().mean().item())
                 _, _, hid_acc = compute_belief_loss_and_acc(out["role_logits"], b["true_roles"], b["seat_ints"])
                 val_hid_bel += hid_acc
                 v_steps += 1
 
         dt = time.perf_counter() - t0
+        denom_tr = max(1, steps)
+        denom_v = max(1, v_steps)
+        mean_val = val_act_loss / denom_v
         print(
             f"Epoch {epoch:02d}/{args.epochs} ({dt:.1f}s) | "
-            f"train_act={tr_act_loss/steps:.3f} acc={tr_acc/steps*100:.1f}% bel={tr_bel_loss/steps:.3f} val_mse={tr_val_loss/steps:.3f} | "
-            f"val_act={val_act_loss/max(1,v_steps):.3f} val_acc={val_acc/max(1,v_steps)*100:.1f}% hidden_role_acc={val_hid_bel/max(1,v_steps)*100:.1f}%",
+            f"train_act={tr_act_loss/denom_tr:.3f} acc={tr_acc/denom_tr*100:.1f}% bel={tr_bel_loss/denom_tr:.3f} val_mse={tr_val_loss/denom_tr:.3f} | "
+            f"val_act={mean_val:.3f} val_acc={val_acc/denom_v*100:.1f}% hidden_role_acc={val_hid_bel/denom_v*100:.1f}%",
             flush=True,
         )
+        if v_steps > 0 and np.isfinite(mean_val) and mean_val < best_val_loss:
+            best_val_loss = mean_val
+            best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
 
-    torch.save({"model": net.state_dict(), "vocab": vocab, "arch": net.arch, "stage": "bc"}, args.out)
-    print(f"Saved BC checkpoint to {args.out}")
+    save_sd = best_sd if best_sd is not None else net.state_dict()
+    torch.save({"model": save_sd, "vocab": vocab, "arch": net.arch, "stage": "bc"}, args.out)
+    print(f"Saved BC checkpoint to {args.out} (best_val_act={best_val_loss:.4f})")
 
 
 if __name__ == "__main__":

@@ -3,15 +3,15 @@ import * as path from 'node:path';
 import type { Ruleset } from '../../ink-sanguosha/game/catalog';
 import type { TableMode } from '../../ink-sanguosha/game/room-rules';
 import { act, createGame } from '../../ink-sanguosha/game/engine';
-import { encodeDecision, kingdomWinReward, roleWinReward } from './featurizer';
+import { competitiveWinReward, encodeDecision, kingdomWinReward, roleWinReward } from './featurizer';
 import { chooseHeuristicOption } from './heuristic';
 import {
+  COMP_SEAT_FLOAT_DIM,
   EVENT_INT_DIM,
   GLOBAL_DIM,
   HAND_INT_DIM,
   KINGDOM_SEAT_FLOAT_DIM,
   KINGDOM_SEAT_INT_DIM,
-  KINGDOM_VOCAB_SPEC,
   MAX_EVENTS,
   MAX_HAND,
   MAX_OPTIONS,
@@ -21,7 +21,8 @@ import {
   OPT_INT_DIM,
   SEAT_FLOAT_DIM,
   SEAT_INT_DIM,
-  VOCAB_SPEC,
+  isCompetitiveMode,
+  vocabSpecForMode,
 } from './vocab';
 
 const args = process.argv.slice(2);
@@ -36,14 +37,15 @@ function argStr(name: string, fallback: string): string {
 
 const numGames = argNum('games', 3000);
 const numPlayers = argNum('players', 5);
-const ruleset = argStr('ruleset', 'standard') as Ruleset;
+const rulesetArg = argStr('ruleset', 'standard');
 const mode = argStr('mode', 'identity') as TableMode;
 const seedStart = argNum('seed', 10000);
 const outDir = argStr('out', path.resolve('ink-sanguosha-ai/data/bc'));
 const isKg = mode === 'kingdoms';
-const sIntDim = isKg ? KINGDOM_SEAT_INT_DIM : SEAT_INT_DIM;
-const sFloatDim = isKg ? KINGDOM_SEAT_FLOAT_DIM : SEAT_FLOAT_DIM;
-const activeVocab = isKg ? KINGDOM_VOCAB_SPEC : VOCAB_SPEC;
+const isComp = isCompetitiveMode(mode);
+const activeVocab = vocabSpecForMode(mode);
+const sIntDim = activeVocab.seatIntDim;
+const sFloatDim = isKg ? KINGDOM_SEAT_FLOAT_DIM : isComp ? COMP_SEAT_FLOAT_DIM : SEAT_FLOAT_DIM;
 fs.mkdirSync(outDir, { recursive: true });
 fs.writeFileSync(path.join(outDir, 'vocab.json'), JSON.stringify(activeVocab, null, 2));
 
@@ -71,11 +73,12 @@ const winnerCounts: Record<string, number> = {};
 
 for (let gi = 0; gi < numGames; gi++) {
   if (count >= MAX_SAMPLES - 900) break;
-  const g = createGame(names, seedStart + gi, ruleset, 'random', mode);
+  const rs: Ruleset = rulesetArg === 'mixed' ? (gi % 2 === 0 ? 'all' : 'standard') : (rulesetArg as Ruleset);
+  const g = createGame(names, seedStart + gi, rs, 'random', mode);
   const gameSampleSeats: number[] = [];
   const startIdx = count;
   let steps = 0;
-  const maxSteps = numPlayers >= 7 || isKg ? 2600 : 1200;
+  const maxSteps = numPlayers >= 7 || isKg ? 2600 : mode === 'team3v3' ? 1800 : 1200;
 
   let crashed = false;
   while (!g.winner && g.decision && steps < maxSteps) {
@@ -122,7 +125,9 @@ for (let gi = 0; gi < numGames; gi++) {
     const seat = gameSampleSeats[k];
     valueTargetBuf[startIdx + k] = isKg
       ? kingdomWinReward(g, seat, w)
-      : roleWinReward(g.players[seat].role, w);
+      : isComp
+        ? competitiveWinReward(g.players[seat].role, w)
+        : roleWinReward(g.players[seat].role, w);
   }
 }
 
@@ -147,7 +152,7 @@ const meta = {
   samples: count,
   games: completedGames,
   numPlayers,
-  ruleset,
+  ruleset: rulesetArg,
   mode,
   winnerCounts,
   vocab: activeVocab,

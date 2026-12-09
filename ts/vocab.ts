@@ -9,11 +9,16 @@ export const MAX_OPTIONS = 32;
 export const GLOBAL_DIM = 40;
 export const SEAT_INT_DIM = 9;
 export const SEAT_FLOAT_DIM = 16;
+export const COMP_SEAT_FLOAT_DIM = 24;
 export const HAND_INT_DIM = 4;
 export const EVENT_INT_DIM = 6;
 export const OPT_INT_DIM = 7;
-export const OPT_FLOAT_DIM = 4;
+export const OPT_FLOAT_DIM = 8;
 export const OMNI_SEAT_FLOAT_DIM = 12;
+
+export function isCompetitiveMode(mode?: string): boolean {
+  return mode === 'duel1v1' || mode === 'team2v2' || mode === 'team3v3';
+}
 
 export const PHASES = [
   '选将',
@@ -83,6 +88,10 @@ export const ACTION_PREFIXES = [
   'faction',
   'axe',
   'confirm',
+  'pick-general',
+  'unit',
+  'opening',
+  'draft',
 ] as const;
 
 export const PROMPT_TYPES = [
@@ -117,6 +126,7 @@ const skillNames = Array.from(
 export const heroToId = new Map<string, number>(heroNames.map((n, i) => [n, i + 1]));
 export const cardNameToId = new Map<string, number>(cardNames.map((n, i) => [n, i + 1]));
 export const skillToId = new Map<string, number>(skillNames.map((n, i) => [n, i + 1]));
+export const heroFactionMap = Object.fromEntries(heroes.map((h) => [h.name, h.faction]));
 
 // Shared symbol table for events / option hero-or-skill slot:
 // 0 = pad/none, 1..C = cards, C+1..C+H = heroes, C+H+1..C+H+S = skills
@@ -146,9 +156,18 @@ export const prefixToId = new Map<string, number>(ACTION_PREFIXES.map((p, i) => 
 
 export function classifyPrompt(prompt: string): number {
   if (!prompt) return 0;
-  if (prompt.includes('选择你的武将') || prompt.includes('选将')) return 1;
+  if (
+    prompt.includes('选择你的武将') ||
+    prompt.includes('选将') ||
+    prompt.includes('轮选') ||
+    prompt.includes('出场武将') ||
+    prompt.includes('布阵') ||
+    prompt.includes('先后')
+  ) {
+    return 1;
+  }
   if (prompt.includes('出牌阶段')) return 2;
-  if (prompt.includes('选择目标') || prompt.includes('指定') || prompt.includes('目标')) return 3;
+  if (prompt.includes('选择目标') || prompt.includes('指定') || prompt.includes('目标') || prompt.includes('行动权') || prompt.includes('先行动')) return 3;
   if (prompt.includes('闪')) return 4;
   if (prompt.includes('决斗')) return 17;
   if (prompt.includes('濒死') || prompt.includes('求桃')) return 18;
@@ -193,8 +212,13 @@ export const VOCAB_SPEC = {
   numPrompts: PROMPT_TYPES.length,
 };
 
+export const COMP_VOCAB_SPEC = {
+  ...VOCAB_SPEC,
+  seatFloatDim: COMP_SEAT_FLOAT_DIM,
+};
+
 // =============================================================================
-// Kingdoms (国战) dedicated vocabulary (keeps identity VOCAB_SPEC untouched)
+// Kingdoms (国战) dedicated vocabulary
 // =============================================================================
 export const KINGDOM_SEAT_INT_DIM = 10;    // adds slot 9 = deputyHeroId
 export const KINGDOM_SEAT_FLOAT_DIM = 20;  // adds headShown, deputyShown, isKnownAlly, isKnownEnemy
@@ -222,6 +246,7 @@ export const kgSkillToId = new Map<string, number>(kgSkillNames.map((n, i) => [n
 export const kgFactionToId = new Map<string, number>(KINGDOM_FACTIONS.map((f, i) => [f, i]));
 export const kgTrueFactionToIndex = new Map<string, number>(KINGDOM_TRUE_FACTIONS.map((f, i) => [f, i]));
 export const kgPrefixToId = new Map<string, number>(KINGDOM_ACTION_PREFIXES.map((p, i) => [p, i]));
+export const kgHeroFactionMap = Object.fromEntries(kingdomHeroes.map((h) => [h.name, h.faction]));
 
 const KG_CARD_OFFSET = 1;
 const KG_HERO_OFFSET = KG_CARD_OFFSET + cardNames.length;
@@ -275,3 +300,60 @@ export const KINGDOM_VOCAB_SPEC = {
 
 export const KG_HERO_OFFSET_EXPORT = KG_HERO_OFFSET;
 export const KG_SKILL_OFFSET_EXPORT = KG_SKILL_OFFSET;
+
+export function vocabSpecForMode(mode?: string) {
+  if (mode === 'kingdoms') return KINGDOM_VOCAB_SPEC;
+  if (isCompetitiveMode(mode)) return COMP_VOCAB_SPEC;
+  return VOCAB_SPEC;
+}
+
+export function buildVocabMaps(kind: 'standard' | 'kingdoms' | 'competitive') {
+  const cardMetaType = Object.fromEntries(
+    Object.entries(cardMeta).map(([k, v]) => [k, v.type]),
+  );
+  const cardMetaRange = Object.fromEntries(
+    Object.entries(cardMeta)
+      .filter(([, v]) => v.range !== undefined)
+      .map(([k, v]) => [k, v.range]),
+  );
+  if (kind === 'kingdoms') {
+    return {
+      vocab: KINGDOM_VOCAB_SPEC,
+      phases: [...PHASES],
+      factions: [...KINGDOM_FACTIONS],
+      roles: [...KINGDOM_TRUE_FACTIONS],
+      suits: [...SUITS],
+      cardTypes: [...CARD_TYPES],
+      eventTypes: [...EVENT_TYPES],
+      eventStages: [...EVENT_STAGES],
+      actionPrefixes: [...KINGDOM_ACTION_PREFIXES],
+      heroToId: Object.fromEntries(kgHeroToId),
+      cardNameToId: Object.fromEntries(cardNameToId),
+      skillToId: Object.fromEntries(kgSkillToId),
+      heroFaction: kgHeroFactionMap,
+      cardMetaType,
+      cardMetaRange,
+      heroOffset: KG_HERO_OFFSET,
+      skillOffset: KG_SKILL_OFFSET,
+    };
+  }
+  return {
+    vocab: kind === 'competitive' ? COMP_VOCAB_SPEC : VOCAB_SPEC,
+    phases: [...PHASES],
+    factions: [...FACTIONS],
+    roles: [...ROLES],
+    suits: [...SUITS],
+    cardTypes: [...CARD_TYPES],
+    eventTypes: [...EVENT_TYPES],
+    eventStages: [...EVENT_STAGES],
+    actionPrefixes: [...ACTION_PREFIXES],
+    heroToId: Object.fromEntries(heroToId),
+    cardNameToId: Object.fromEntries(cardNameToId),
+    skillToId: Object.fromEntries(skillToId),
+    heroFaction: heroFactionMap,
+    cardMetaType,
+    cardMetaRange,
+    heroOffset: HERO_OFFSET,
+    skillOffset: SKILL_OFFSET,
+  };
+}
