@@ -1,0 +1,82 @@
+{
+  "team3v3": {
+    "mode": "team3v3",
+    "status": "ok",
+    "players": 6,
+    "ruleset": "all",
+    "onnx": "ink_policy_team3v3.onnx",
+    "best_checkpoint": "C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\v4_1_smoke_team3v3\\ppo_best.pt",
+    "best_update": 80,
+    "promoted": false,
+    "promotion_note": "SMOKE_ONLY",
+    "v3_calibrated_vs_heuristic": 0.55,
+    "vs_heuristic": 0.625,
+    "vs_random": 1.0,
+    "v4_1_vs_v3": 0.575,
+    "v4_1_vs_v3_raw": 0.53,
+    "v3_vs_v4_1_raw": 0.38,
+    "hidden_role_acc": 0.0,
+    "by_role_vs_heur": {
+      "暖色": "122/198 (61.6%)",
+      "冷色": "128/202 (63.4%)"
+    },
+    "by_role_v4_1_vs_v3": {
+      "暖色": "22/44 (50.0%)",
+      "冷色": "31/56 (55.4%)"
+    },
+    "draw_rate": 0.0025,
+    "avg_rounds": 5.22,
+    "total_episodes": 14208,
+    "elapsed_min": 33.33,
+    "onnx_mb": 24.13,
+    "max_diff": 2.384185791015625e-06,
+    "rel_diff": 5.791449665873894e-07,
+    "prob_diff": 0.0,
+    "v_diff": 2.682209014892578e-07,
+    "cpu_b1_ms": 1.61,
+    "cpu_b5_ms": 5.13,
+    "log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\v4_1_smoke_team3v3\\team3v3_v4_1.onnx (24.13 MB) | max_diff=2.38e-06 rel=5.79e-07 prob=0.00e+00 v=2.68e-07 | CPU b=1: 1.61ms | b=5(139-draft): 5.13ms"
+  },
+  "standard": {
+    "mode": "standard",
+    "status": "ok",
+    "players": 5,
+    "ruleset": "standard",
+    "onnx": "ink_policy_standard.onnx",
+    "best_checkpoint": "C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\v4_1_smoke_standard\\ppo_best.pt",
+    "best_update": 40,
+    "promoted": false,
+    "promotion_note": "SMOKE_ONLY",
+    "v3_calibrated_vs_heuristic": 0.4125,
+    "vs_heuristic": 0.395,
+    "vs_random": 0.7333,
+    "v4_1_vs_v3": 0.43,
+    "v4_1_vs_v3_raw": 0.36,
+    "v3_vs_v4_1_raw": 0.5,
+    "hidden_role_acc": 0.5321,
+    "by_role_vs_heur": {
+      "主公": "21/70 (30.0%)",
+      "忠臣": "31/83 (37.3%)",
+      "反贼": "94/177 (53.1%)",
+      "内奸": "12/70 (17.1%)"
+    },
+    "by_role_v4_1_vs_v3": {
+      "主公": "4/15 (26.7%)",
+      "忠臣": "7/14 (50.0%)",
+      "反贼": "25/48 (52.1%)",
+      "内奸": "0/23 (0.0%)"
+    },
+    "draw_rate": 0.0675,
+    "avg_rounds": 16.22,
+    "total_episodes": 8629,
+    "elapsed_min": 38.61,
+    "onnx_mb": 24.12,
+    "max_diff": 9.5367431640625e-07,
+    "rel_diff": 7.989472431965847e-08,
+    "prob_diff": 0.0,
+    "v_diff": 2.980232238769531e-07,
+    "cpu_b1_ms": 1.58,
+    "cpu_b5_ms": 5.65,
+    "log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\v4_1_smoke_standard\\standard_v4_1.onnx (24.12 MB) | max_diff=9.54e-07 rel=7.99e-08 prob=0.00e+00 v=2.98e-07 | CPU b=1: 1.58ms | b=5(139-draft): 5.65ms"
+  }
+}

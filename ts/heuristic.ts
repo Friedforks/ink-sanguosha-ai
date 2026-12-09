@@ -43,6 +43,14 @@ const KEEP_VALUE: Record<string, number> = {
   桃园结义: 52, 五谷丰登: 50, 借刀杀人: 44, 闪电: 20,
 };
 
+const ALIGN_ATTACK_CARDS = new Set([
+  '杀', '火杀', '雷杀', '决斗', '火攻', '乐不思蜀', '兵粮寸断', '顺手牵羊', '过河拆桥', '铁索连环',
+]);
+const ALIGN_HELPFUL_SKILLS = new Set([
+  '仁德', '青囊', '结姻', '护驾', '激将', '救援', '黄天', '颂威', '暴虐',
+  '遗计', '节命', '补益', '举荐', '安恤', '直谏', '好施', '恩怨', '甘露', '明策', '授印',
+]);
+
 function estimateLordAlignment(obs: ReturnType<typeof view>, selfSeat: number): number[] {
   const n = obs.players.length;
   const score = new Array<number>(n).fill(0);
@@ -52,16 +60,29 @@ function estimateLordAlignment(obs: ReturnType<typeof view>, selfSeat: number): 
   for (const ev of obs.events ?? []) {
     if (ev.from === undefined || ev.to === undefined || ev.from === ev.to) continue;
     const from = ev.from, to = ev.to;
+    if (from < 0 || from >= n || to < 0 || to >= n) continue;
     if (ev.type === 'damage') {
-      if (to === lord) score[from] -= 0.7;
-      else if (score[to] < -0.3) score[from] += 0.35;
-      else if (score[to] > 0.3 && from !== lord) score[from] -= 0.25;
+      if (to === lord) score[from] -= 0.75;
+      else if (score[to] <= -0.3) score[from] += 0.38;
+      else if (score[to] >= 0.3 && from !== lord) score[from] -= 0.3;
     } else if (ev.type === 'heal') {
-      if (to === lord) score[from] += 0.65;
-      else if (score[to] < -0.3) score[from] -= 0.45;
-    } else if (ev.type === 'card' && (ev.label === '杀' || ev.label === '决斗' || ev.label === '乐不思蜀' || ev.label === '顺手牵羊' || ev.label === '过河拆桥')) {
+      if (to === lord) score[from] += 0.8;
+      else if (score[to] <= -0.3) score[from] -= 0.5;
+      else if (score[to] >= 0.35) score[from] += 0.35;
+    } else if (ev.type === 'card' && ALIGN_ATTACK_CARDS.has(ev.label)) {
+      if (ev.stage && ev.stage !== 'target') continue;
       if (to === lord) score[from] -= 0.55;
-      else if (score[to] < -0.3) score[from] += 0.25;
+      else if (score[to] <= -0.3) score[from] += 0.25;
+      else if (score[to] >= 0.35 && from !== lord) score[from] -= 0.2;
+    } else if (ev.type === 'skill') {
+      if (ALIGN_HELPFUL_SKILLS.has(ev.label)) {
+        if (to === lord) score[from] += 0.5;
+        else if (score[to] <= -0.3) score[from] -= 0.35;
+        else if (score[to] >= 0.35) score[from] += 0.25;
+      } else {
+        if (to === lord) score[from] -= 0.45;
+        else if (score[to] <= -0.3) score[from] += 0.22;
+      }
     }
   }
 
@@ -70,12 +91,41 @@ function estimateLordAlignment(obs: ReturnType<typeof view>, selfSeat: number): 
     if (r === '主公' || r === '忠臣') score[i] = 1.0;
     else if (r === '反贼') score[i] = -1.0;
     else if (r === '内奸') score[i] = -0.15;
-    score[i] = Math.max(-1, Math.min(1, score[i]));
+    else score[i] = Math.max(-1, Math.min(1, score[i]));
   }
   const myRole = obs.players[selfSeat].role;
   if (myRole === '主公' || myRole === '忠臣') score[selfSeat] = 1.0;
   else if (myRole === '反贼') score[selfSeat] = -1.0;
   return score;
+}
+
+const HELPFUL_PROMPT_KEYS = [
+  '仁德', '遗计', '节命', '青囊', '结姻', '交给', '回复', '补益', '举荐',
+  '安恤', '直谏', '好施', '明策', '恩怨', '护驾', '激将', '救援', '授印',
+];
+const HOSTILE_INVOKE_KEYS = [
+  '铁骑', '烈弓', '狂斧', '猛进', '刚烈', '反馈', '雷击', '天香', '伏枥',
+  '寒冰剑', '麒麟弓', '雌雄', '贯石斧', '青龙', '放逐', '断肠', '流离',
+  '破军', '潜袭', '烈刃', '焚心', '狂骨', '诛害', '暴虐', '鸩毒',
+];
+
+function extractTargetSeatFromOpt(
+  o: { id: string; label: string; targetSeat?: number },
+  players: ReturnType<typeof view>['players'],
+): number | undefined {
+  if (o.targetSeat !== undefined) return o.targetSeat;
+  const m = /^(?:seat|target|unit|opening):(\d+)$/.exec(o.id);
+  if (m) return Number(m[1]);
+  const m2 = /^(?:give|yiji|fanjian|lijian):(\d+)$/.exec(o.id);
+  if (m2) {
+    const idx = Number(m2[1]);
+    if (idx >= 0 && idx < players.length) return idx;
+  }
+  for (let i = 0; i < players.length; i++) {
+    const pn = players[i].name;
+    if (pn && o.label.includes(pn)) return i;
+  }
+  return undefined;
 }
 
 function relationScore(obs: ReturnType<typeof view>, selfSeat: number, targetSeat: number, align: number[]): number {
@@ -266,41 +316,65 @@ export function chooseHeuristicOption(g: Game): string {
     if (playOpt) return playOpt.id;
   }
 
-  // 5. Target selection (seat:* or target:*)
-  const targetOpts = options.filter((o) => o.targetSeat !== undefined);
-  if (targetOpts.length > 0) {
-    const isHelpful = prompt.includes('仁德') || prompt.includes('遗计') || prompt.includes('青囊') || prompt.includes('结姻') || prompt.includes('交给') || prompt.includes('回复');
-    let best = targetOpts[0], bestScore = -1e9;
-    for (const o of targetOpts) {
-      const t = o.targetSeat!;
+  // 5. Target selection (seat:* / target:* / named target options)
+  const resolvedTargets = options
+    .map((o) => ({ o, t: extractTargetSeatFromOpt(o, obs.players) }))
+    .filter((x): x is { o: (typeof options)[number]; t: number } => x.t !== undefined);
+  if (resolvedTargets.length > 0) {
+    const isHelpful = HELPFUL_PROMPT_KEYS.some((k) => prompt.includes(k));
+    let best = resolvedTargets[0].o, bestScore = -1e9, bestRel = 0;
+    for (const { o, t } of resolvedTargets) {
       const tp = obs.players[t];
       const rel = relationScore(obs, seat, t, align);
       let s = isHelpful ? rel * 100 : -rel * 100;
       if (isHelpful) {
+        if (rel < -0.2) s -= 250;
         s += (tp.maxHp - tp.hp) * 18;
         if (is3v3 && (t === 1 || t === 4)) s += 35;
       } else {
+        if (rel > 0.2) s -= 300;
         s += (5 - tp.hp) * 14;
         if (self.role === '反贼' && tp.role === '主公') s += 35;
         if (is3v3 && (t === 1 || t === 4) && rel < 0) s += 55;
         if (tp.handCount === 0) s += 10;
       }
-      if (s > bestScore) { bestScore = s; best = o; }
+      if (s > bestScore) { bestScore = s; best = o; bestRel = rel; }
     }
     const cancelOpt = options.find((o) => o.id === 'cancel' || o.id === 'pass' || o.id === 'done');
-    if (cancelOpt && bestScore < -20) {
-      if (mem.lastPlayOpt) mem.blocked.add(mem.lastPlayOpt);
-      return cancelOpt.id;
+    if (cancelOpt) {
+      if (!isHelpful && bestRel > 0.2) {
+        if (mem.lastPlayOpt) mem.blocked.add(mem.lastPlayOpt);
+        return cancelOpt.id;
+      }
+      if (isHelpful && bestRel < -0.2) {
+        if (mem.lastPlayOpt) mem.blocked.add(mem.lastPlayOpt);
+        return cancelOpt.id;
+      }
+      if (bestScore < -20) {
+        if (mem.lastPlayOpt) mem.blocked.add(mem.lastPlayOpt);
+        return cancelOpt.id;
+      }
     }
     return best.id;
   }
 
-  // 6. Skill invoke (yes/no)
+  // 6. Skill invoke (yes/no with strict friendly-fire protection)
   const invokeOpt = options.find((o) => o.id === 'invoke');
   const passOpt = options.find((o) => o.id === 'pass');
   if (invokeOpt && passOpt) {
     if (prompt.includes('苦肉') && self.hp <= 2) return passOpt.id;
     if (prompt.includes('裸衣') && !myHand.some((c) => c.name === '杀' || c.name === '火杀' || c.name === '雷杀' || c.name === '决斗')) return passOpt.id;
+    if (HOSTILE_INVOKE_KEYS.some((k) => prompt.includes(k))) {
+      let tgt = obs.players.findIndex((p, idx) => idx !== seat && p.name && prompt.includes(p.name));
+      if (tgt < 0 && obs.resolution?.currentTarget != null && obs.resolution.currentTarget !== seat) {
+        tgt = obs.resolution.currentTarget;
+      } else if (tgt < 0 && obs.resolution?.source != null && obs.resolution.source !== seat) {
+        tgt = obs.resolution.source;
+      }
+      if (tgt >= 0 && relationScore(obs, seat, tgt, align) > 0.25) {
+        return passOpt.id;
+      }
+    }
     return invokeOpt.id;
   }
 
@@ -308,7 +382,10 @@ export function chooseHeuristicOption(g: Game): string {
   const endOpt = options.find((o) => o.id === 'end');
   if (endOpt) {
     let best = endOpt, bestScore = 0;
-    const hasEnemy = obs.players.some((p, i) => i !== seat && p.alive && relationScore(obs, seat, i, align) < 0);
+    const hasEnemy = obs.players.some((p, i) => i !== seat && p.alive && relationScore(obs, seat, i, align) < -0.15);
+    const hasAlly = obs.players.some((p, i) => i !== seat && p.alive && relationScore(obs, seat, i, align) > 0.25);
+    const hasInjuredAlly = obs.players.some((p, i) => p.alive && p.hp < p.maxHp && (i === seat || relationScore(obs, seat, i, align) > 0.25));
+    const aliveEnemies = obs.players.filter((p, i) => i !== seat && p.alive && relationScore(obs, seat, i, align) < -0.15).length;
     for (const o of options) {
       if (o.id === 'end' || mem.blocked.has(o.id)) continue;
       let s = 5;
@@ -322,8 +399,8 @@ export function chooseHeuristicOption(g: Game): string {
           else if (t === '防具' || t === '+1马' || t === '-1马' || t === '武器') {
             const alreadyHas = self.equip.some((e) => cardMeta[e.name]?.type === t);
             s = alreadyHas ? 2 : 84;
-          } else if (c.name === '顺手牵羊' || c.name === '乐不思蜀' || c.name === '兵粮寸断') s = 82;
-          else if (c.name === '过河拆桥' || c.name === '火攻') s = 76;
+          } else if (c.name === '顺手牵羊' || c.name === '乐不思蜀' || c.name === '兵粮寸断') s = hasEnemy ? 82 : 20;
+          else if (c.name === '过河拆桥' || c.name === '火攻') s = hasEnemy ? 76 : 20;
           else if (c.name === '酒') s = hasEnemy && myHand.some((x) => x.name === '杀' || x.name === '火杀' || x.name === '雷杀') ? 80 : -20;
           else if (c.name === '铁索连环') s = 30;
           else if (c.name === '五谷丰登') s = 68;
@@ -340,19 +417,59 @@ export function chooseHeuristicOption(g: Game): string {
           } else if (c.name === '闪电') s = -5;
         }
       } else if (o.id.startsWith('skill:')) {
-        if (o.label.includes('苦肉')) s = self.hp >= 3 && myHand.length < 4 ? 55 : -20;
-        else if (o.label.includes('制衡')) s = myHand.length >= 2 ? 78 : 10;
-        else if (o.label.includes('青囊') || o.label.includes('结姻')) s = 75;
-        else if (o.label.includes('离间') || o.label.includes('反间')) s = 73;
-        else s = 40;
-      } else if (o.id.startsWith('wusheng:') || o.id.startsWith('qixi:') || o.id.startsWith('guose:')) {
-        s = 60;
+        if (o.label.includes('苦肉')) s = self.hp >= 3 && myHand.length < 4 ? 58 : -20;
+        else if (o.label.includes('制衡')) s = myHand.length >= 2 ? 84 : 15;
+        else if (o.label.includes('青囊')) s = hasInjuredAlly ? 86 : -20;
+        else if (o.label.includes('结姻')) s = hasInjuredAlly && myHand.length >= 2 ? 85 : -20;
+        else if (o.label.includes('仁德') || o.label.includes('明策') || o.label.includes('安恤') || o.label.includes('直谏') || o.label.includes('举荐')) s = hasAlly && myHand.length >= 2 ? 77 : -10;
+        else if (o.label.includes('离间')) s = aliveEnemies >= 2 ? 81 : -10;
+        else if (o.label.includes('强袭')) s = hasEnemy && (self.equip.some((e) => cardMeta[e.name]?.type === '武器') || self.hp >= 3) ? 79 : -10;
+        else if (
+          o.label.includes('反间') || o.label.includes('驱虎') || o.label.includes('缔盟') ||
+          o.label.includes('挑衅') || o.label.includes('散谣') || o.label.includes('峻刑') ||
+          o.label.includes('攻心') || o.label.includes('灭计') || o.label.includes('排异') ||
+          o.label.includes('弓骑') || o.label.includes('解烦') || o.label.includes('乱击') ||
+          o.label.includes('奇策') || o.label.includes('眩惑') || o.label.includes('业炎') ||
+          o.label.includes('琴音') || o.label.includes('甘露')
+        ) {
+          s = hasEnemy ? 78 : -10;
+        } else {
+          s = hasEnemy ? 66 : 30;
+        }
+      } else if (
+        o.id.startsWith('wusheng:') || o.id.startsWith('longdan:') ||
+        o.id.startsWith('qixi:') || o.id.startsWith('guose:') || o.id.startsWith('spear:')
+      ) {
+        s = hasEnemy ? 68 : 20;
       }
       if (s > bestScore) { bestScore = s; best = o; }
     }
     mem.lastPlayOpt = best.id !== 'end' ? best.id : undefined;
     return best.id;
   }
+
+  // 8. Smart card/multi-card sub-menu fallback (avoid dumping 桃/无懈 unnecessarily)
+  const addOpts = options.filter((o) => /^(?:add|hand|card|discard|top|bottom|visible|pick):(\d+)$/.test(o.id));
+  const doneOpt = options.find((o) => o.id === 'done' || o.id === 'confirm');
+  if (addOpts.length > 0) {
+    const isTakeMenu = prompt.includes('获得') || prompt.includes('顺手') || prompt.includes('五谷') || prompt.includes('观星') || prompt.includes('挑选') || prompt.includes('拿') || prompt.includes('取');
+    let chosenAdd = addOpts[0], bestCardScore = isTakeMenu ? -1e9 : 1e9;
+    for (const o of addOpts) {
+      const m = /:(\d+)$/.exec(o.id);
+      const cid = m ? Number(m[1]) : undefined;
+      const c = cid !== undefined ? (handById.get(cid) ?? g.cards[cid]) : undefined;
+      const val = c ? cardKeepScore(c.name) : 50;
+      if (isTakeMenu ? val > bestCardScore : val < bestCardScore) {
+        bestCardScore = val;
+        chosenAdd = o;
+      }
+    }
+    if (doneOpt && !isTakeMenu && bestCardScore >= 76) {
+      return doneOpt.id;
+    }
+    return chosenAdd.id;
+  }
+  if (doneOpt) return doneOpt.id;
 
   const nonCancel = options.find((o) => o.id !== 'cancel');
   if (!nonCancel && mem.lastPlayOpt) mem.blocked.add(mem.lastPlayOpt);

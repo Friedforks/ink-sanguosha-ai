@@ -20,6 +20,7 @@ import {
   OMNI_SEAT_FLOAT_DIM,
   OPT_FLOAT_DIM,
   OPT_INT_DIM,
+  PAIR_FLOAT_DIM,
   SEAT_FLOAT_DIM,
   SEAT_INT_DIM,
   isCompetitiveMode,
@@ -55,7 +56,7 @@ fs.writeFileSync(path.join(outDir, 'vocab.json'), JSON.stringify(activeVocab, nu
 const names = Array.from({ length: numPlayers }, (_, i) => 'P' + (i + 1));
 
 // Pre-estimate buffer capacity (avg ~260 multi-option decisions per 8p game)
-const MAX_SAMPLES = Math.min(1_200_000, numGames * (numPlayers >= 7 ? 320 : 240));
+const MAX_SAMPLES = Math.min(800_000, numGames * (numPlayers >= 7 ? 320 : 240));
 
 const globalBuf = new Float32Array(MAX_SAMPLES * GLOBAL_DIM);
 const seatIntBuf = new Int16Array(MAX_SAMPLES * MAX_SEATS * sIntDim);
@@ -64,6 +65,7 @@ const handIntBuf = new Int16Array(MAX_SAMPLES * MAX_HAND * HAND_INT_DIM);
 const eventIntBuf = new Int16Array(MAX_SAMPLES * MAX_EVENTS * EVENT_INT_DIM);
 const optIntBuf = new Int16Array(MAX_SAMPLES * MAX_OPTIONS * OPT_INT_DIM);
 const optFloatBuf = new Float32Array(MAX_SAMPLES * MAX_OPTIONS * OPT_FLOAT_DIM);
+const pairFloatBuf = new Float32Array(MAX_SAMPLES * MAX_SEATS * MAX_SEATS * PAIR_FLOAT_DIM);
 const trueRolesBuf = new Int8Array(MAX_SAMPLES * MAX_SEATS);
 const omniSeatBuf = new Float32Array(MAX_SAMPLES * MAX_SEATS * OMNI_SEAT_FLOAT_DIM);
 const actionBuf = new Int16Array(MAX_SAMPLES);
@@ -107,6 +109,7 @@ for (let gi = 0; gi < numGames; gi++) {
         eventIntBuf.set(enc.eventInts, count * MAX_EVENTS * EVENT_INT_DIM);
         optIntBuf.set(enc.optInts, count * MAX_OPTIONS * OPT_INT_DIM);
         optFloatBuf.set(enc.optFloats, count * MAX_OPTIONS * OPT_FLOAT_DIM);
+        pairFloatBuf.set(enc.pairFloats, count * MAX_SEATS * MAX_SEATS * PAIR_FLOAT_DIM);
         trueRolesBuf.set(enc.trueRoles!, count * MAX_SEATS);
         omniSeatBuf.set(enc.omniSeatFloats!, count * MAX_SEATS * OMNI_SEAT_FLOAT_DIM);
         actionBuf[count] = actionIdx;
@@ -154,6 +157,7 @@ writeSlice('hand_ints.i16', handIntBuf, count * MAX_HAND * HAND_INT_DIM, 2);
 writeSlice('event_ints.i16', eventIntBuf, count * MAX_EVENTS * EVENT_INT_DIM, 2);
 writeSlice('opt_ints.i16', optIntBuf, count * MAX_OPTIONS * OPT_INT_DIM, 2);
 writeSlice('opt_floats.f32', optFloatBuf, count * MAX_OPTIONS * OPT_FLOAT_DIM, 4);
+writeSlice('pair_floats.f32', pairFloatBuf, count * MAX_SEATS * MAX_SEATS * PAIR_FLOAT_DIM, 4);
 writeSlice('true_roles.i8', trueRolesBuf, count * MAX_SEATS, 1);
 writeSlice('omni_seat_floats.f32', omniSeatBuf, count * MAX_SEATS * OMNI_SEAT_FLOAT_DIM, 4);
 writeSlice('actions.i16', actionBuf, count, 2);

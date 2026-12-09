@@ -1,0 +1,9 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3090 (24576 MiB)",
+  "cpu": "AMD Ryzen 9 9950X3D 16-Core Processor (32 logical)",
+  "ram_gb": 31.2,
+  "disk_free_gb": 146.0,
+  "recommended_workers": 16,
+  "recommended_envs_per_worker": 24,
+  "recommended_batch_transitions": 24576
+}

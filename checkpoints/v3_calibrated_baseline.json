@@ -1,0 +1,95 @@
+{
+  "kingdoms": {
+    "mode": "kingdoms",
+    "onnx": "ink_policy_kingdoms.onnx",
+    "vs_heuristic": 0.415,
+    "vs_heuristic_games": 400,
+    "vs_heuristic_by_role": {
+      "魏": "41/91 (45.1%)",
+      "蜀": "50/98 (51.0%)",
+      "吴": "27/86 (31.4%)",
+      "群": "48/119 (40.3%)",
+      "野心家": "0/6 (0.0%)"
+    },
+    "vs_random": 0.7133,
+    "vs_random_games": 150,
+    "draw_rate": 0.0,
+    "avg_rounds": 9.48
+  },
+  "standard": {
+    "mode": "standard",
+    "onnx": "ink_policy_standard.onnx",
+    "vs_heuristic": 0.4125,
+    "vs_heuristic_games": 400,
+    "vs_heuristic_by_role": {
+      "主公": "51/83 (61.4%)",
+      "忠臣": "33/97 (34.0%)",
+      "反贼": "78/156 (50.0%)",
+      "内奸": "3/64 (4.7%)"
+    },
+    "vs_random": 0.7533,
+    "vs_random_games": 150,
+    "draw_rate": 0.05,
+    "avg_rounds": 16.39
+  },
+  "identity": {
+    "mode": "identity",
+    "onnx": "ink_policy.onnx",
+    "vs_heuristic": 0.415,
+    "vs_heuristic_games": 400,
+    "vs_heuristic_by_role": {
+      "主公": "52/80 (65.0%)",
+      "忠臣": "17/87 (19.5%)",
+      "反贼": "92/171 (53.8%)",
+      "内奸": "5/62 (8.1%)"
+    },
+    "vs_random": 0.7733,
+    "vs_random_games": 150,
+    "draw_rate": 0.0525,
+    "avg_rounds": 15.21
+  },
+  "team2v2": {
+    "mode": "team2v2",
+    "onnx": "ink_policy_team2v2.onnx",
+    "vs_heuristic": 0.435,
+    "vs_heuristic_games": 400,
+    "vs_heuristic_by_role": {
+      "暖色": "75/197 (38.1%)",
+      "冷色": "99/203 (48.8%)"
+    },
+    "vs_random": 0.9867,
+    "vs_random_games": 150,
+    "draw_rate": 0.0,
+    "avg_rounds": 10.98
+  },
+  "military8": {
+    "mode": "military8",
+    "onnx": "ink_policy_military8.onnx",
+    "vs_heuristic": 0.445,
+    "vs_heuristic_games": 400,
+    "vs_heuristic_by_role": {
+      "主公": "15/45 (33.3%)",
+      "忠臣": "7/104 (6.7%)",
+      "反贼": "156/195 (80.0%)",
+      "内奸": "0/56 (0.0%)"
+    },
+    "vs_random": 0.56,
+    "vs_random_games": 150,
+    "draw_rate": 0.0275,
+    "avg_rounds": 7.97
+  },
+  "team3v3": {
+    "mode": "team3v3",
+    "onnx": "ink_policy_team3v3.onnx",
+    "vs_heuristic": 0.55,
+    "vs_heuristic_games": 400,
+    "vs_heuristic_by_role": {
+      "暖色": "113/207 (54.6%)",
+      "冷色": "107/193 (55.4%)"
+    },
+    "vs_random": 1.0,
+    "vs_random_games": 150,
+    "draw_rate": 0.005,
+    "avg_rounds": 4.54
+  }
+}

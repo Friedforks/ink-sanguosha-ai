@@ -19,8 +19,10 @@ if str(AI_DIR / "py") not in sys.path:
     sys.path.insert(0, str(AI_DIR / "py"))
 
 import numpy as np
+import torch
 
 import server as srv
+from model import InkTransformerNet
 from online_learner import LiveOnlineLearner
 
 
@@ -332,24 +334,31 @@ class TestServerAndOnlineLearner(unittest.TestCase):
         swapped: list[str] = []
         os.environ["INK_ONLINE_ENABLED"] = "1"
         try:
-            learner = LiveOnlineLearner(on_swap=lambda k, s: swapped.append(k), min_new_steps=4)
+            learner = LiveOnlineLearner(on_swap=lambda k, s: swapped.append(k), min_new_steps=4, min_episodes=1)
             learner.stop()
         finally:
             os.environ["INK_ONLINE_ENABLED"] = "0"
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
+            std_maps = json.loads((srv.DEFAULT_MAPS).read_text(encoding="utf-8"))
+            v4_net = InkTransformerNet(std_maps["vocab"], d_model=224, nhead=8, num_layers=3, cand_attn=True)
+            base_ckpt = tmp_dir / "v4_base.pt"
+            torch.save({"model": v4_net.state_dict(), "vocab": std_maps["vocab"], "arch": v4_net.arch}, base_ckpt)
+
             st = learner.routes["identity"]
+            st.base_ckpt = base_ckpt
             st.online_ckpt = tmp_dir / "online_latest.pt"
             st.onnx_path = tmp_dir / "ink_policy.onnx"
 
             payload = _make_standard_payload(compact=False)
-            sess, _, std_maps = srv.get_runtime("identity")
             enc = srv._encode_from_openai_payload(payload["table"], payload["decision"], std_maps)
-            feed = srv._fit_feed_to_session(enc["feed"], sess)
+            feed = enc["feed"]
             opt_ids = enc["optionIds"]
             learner.enabled = True
-            for step in range(20):
+
+            # Incomplete game steps (< winner) must NOT prematurely flush into replay buffer
+            for step in range(30):
                 t = json.loads(json.dumps(payload["table"]))
                 t["round"] = 2 + step
                 t["players"][0]["hp"] = max(1, 5 - (step % 4))
@@ -363,6 +372,25 @@ class TestServerAndOnlineLearner(unittest.TestCase):
                     choice_id=opt_ids[0],
                     is_draft=False,
                 )
+            self.assertEqual(len(st.replay), 0, "Incomplete trajectories must not flush before match completion")
+
+            # Complete episode with terminal winner commits trajectory & allows gated update
+            t_done = json.loads(json.dumps(payload["table"]))
+            t_done["round"] = 33
+            t_done["winner"] = "反贼"
+            learner.record_decision(
+                route_key="identity",
+                seat=1,
+                table=t_done,
+                feed=feed,
+                action_idx=0,
+                old_logp=-0.7,
+                choice_id=opt_ids[0],
+                is_draft=False,
+            )
+            self.assertEqual(st.total_episodes, 1)
+            self.assertGreaterEqual(len(st.replay), 30)
+
             res = learner.force_flush_and_update("identity")
             self.assertTrue(res.get("ok"), f"force_flush_and_update failed: {res}")
             self.assertEqual(st.last_error, "")
@@ -411,8 +439,9 @@ class TestServerAndOnlineLearner(unittest.TestCase):
             }
             enc = srv._encode_from_openai_payload(tbl, dec, comp_maps)
             feed = enc["feed"]
-            self.assertEqual(feed["seat_floats"].shape, (1, 8, 24))
-            self.assertEqual(feed["opt_floats"].shape, (1, 32, 8))
+            self.assertEqual(feed["seat_floats"].shape, (1, 8, 28))
+            self.assertEqual(feed["opt_floats"].shape, (1, 48, 8))
+            self.assertEqual(feed["pair_floats"].shape, (1, 8, 8, 10))
             self.assertEqual(feed["global_feats"][0, 13], 1.0)
             st, _, raw = _asgi_request("POST", "/decide", json_body={"table": tbl, "decision": dec})
             self.assertEqual(st, 200)

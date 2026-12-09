@@ -18,6 +18,7 @@ import {
   OMNI_SEAT_FLOAT_DIM,
   OPT_FLOAT_DIM,
   OPT_INT_DIM,
+  PAIR_FLOAT_DIM,
   PHASES,
   SEAT_FLOAT_DIM,
   SEAT_INT_DIM,
@@ -27,6 +28,7 @@ import {
   classifyPrompt,
   eventStageToId,
   eventTypeToId,
+  extractPromptSkillId,
   factionToId,
   heroToId,
   isCompetitiveMode,
@@ -52,6 +54,7 @@ export interface EncodedStep {
   eventInts: number[];
   optInts: number[];
   optFloats: number[];
+  pairFloats: number[];
   trueRoles?: number[];
   omniSeatFloats?: number[];
 }
@@ -65,6 +68,7 @@ export interface BinaryBatchBuffers {
   eventInts: Int16Array;
   optInts: Int16Array;
   optFloats: Float32Array;
+  pairFloats: Float32Array;
   trueRoles: Int8Array;
   omniSeatFloats: Float32Array;
   seats: Int16Array;
@@ -91,6 +95,7 @@ export function allocBatchBuffers(numEnvs: number, modeOrIsKg: string | boolean 
     eventInts: new Int16Array(numEnvs * MAX_EVENTS * EVENT_INT_DIM),
     optInts: new Int16Array(numEnvs * MAX_OPTIONS * OPT_INT_DIM),
     optFloats: new Float32Array(numEnvs * MAX_OPTIONS * OPT_FLOAT_DIM),
+    pairFloats: new Float32Array(numEnvs * MAX_SEATS * MAX_SEATS * PAIR_FLOAT_DIM),
     trueRoles: new Int8Array(numEnvs * MAX_SEATS),
     omniSeatFloats: new Float32Array(numEnvs * MAX_SEATS * OMNI_SEAT_FLOAT_DIM),
     seats: new Int16Array(numEnvs),
@@ -160,6 +165,343 @@ function isKnownIdentityEnemy(selfRole: string | undefined, targetRole: string |
   return false;
 }
 
+const ALIGN_ATTACK_CARDS = new Set([
+  '杀', '火杀', '雷杀', '决斗', '火攻', '乐不思蜀', '兵粮寸断', '顺手牵羊', '过河拆桥', '铁索连环',
+]);
+const ALIGN_HELPFUL_SKILLS = new Set([
+  '仁德', '青囊', '结姻', '护驾', '激将', '救援', '黄天', '颂威', '暴虐',
+  '遗计', '节命', '补益', '举荐', '安恤', '直谏', '好施', '恩怨', '甘露', '明策', '授印',
+]);
+
+const PAIR_OFFENSIVE_CARDS = new Set(['杀', '火杀', '雷杀', '决斗', '火攻']);
+const PAIR_CONTROL_CARDS = new Set([
+  '过河拆桥', '顺手牵羊', '知己知彼', '乐不思蜀', '兵粮寸断', '借刀杀人', '铁索连环',
+]);
+const PUBLIC_DEFENSE_NAMES = new Set(['桃', '闪', '无懈可击', '无懈可击·国', '酒']);
+const SPENT_FLAG_KEYS = [
+  'nirvanaUsed', 'chaosUsed', 'infernoUsed', 'xiong', 'blazeUsed',
+  'kingdomXiongyi', 'mobileAidUsed', 'mobileStall', 'btFenwei',
+];
+const AWAKENED_FLAG_KEYS = [
+  '凿险', '魂姿', '若愚', '志继', '拜印', 'hongju', 'poshi',
+  'mobileAwake', 'bt勤学', 'bt潜心', 'jieChengzhang',
+];
+
+function hasLimitedUsed(flags: Record<string, any>): boolean {
+  for (let i = 0; i < SPENT_FLAG_KEYS.length; i++) {
+    if (flags[SPENT_FLAG_KEYS[i]]) return true;
+  }
+  return false;
+}
+
+function hasAwakened(flags: Record<string, any>): boolean {
+  for (let i = 0; i < AWAKENED_FLAG_KEYS.length; i++) {
+    if (flags[AWAKENED_FLAG_KEYS[i]]) return true;
+  }
+  return false;
+}
+
+function writeRemainingKeyCardRatios(
+  g: Game,
+  selfSeat: number,
+  gf: Float32Array,
+  gOff: number,
+  baseOffset: number,
+  isKg: boolean,
+  isComp: boolean,
+): void {
+  const isAll = !isKg && (g.ruleset === 'all' || g.ruleset === 'expansion' || g.cards.length >= 130);
+  const exp = isKg
+    ? [8, 14, 29, 3, 3, 4, 8, 5]
+    : isAll
+      ? [12, 24, 44, 7, 4, 5, 11, 4]
+      : [8, 15, 30, 4, 4, 3, 11, 4];
+  const seen = [0, 0, 0, 0, 0, 0, 0, 0];
+  const countedIds = new Set<number>();
+
+  const countCardId = (cid: number) => {
+    if (countedIds.has(cid)) return;
+    countedIds.add(cid);
+    const cname = g.cards[cid]?.name;
+    if (!cname) return;
+    if (cname === '桃') seen[0]++;
+    else if (cname === '闪') seen[1]++;
+    else if (cname === '杀' || cname === '火杀' || cname === '雷杀') seen[2]++;
+    else if (cname === '无懈可击' || cname === '无懈可击·国') seen[3]++;
+    else if (cname === '南蛮入侵' || cname === '万箭齐发') seen[4]++;
+    else if (cname === '乐不思蜀' || cname === '兵粮寸断') seen[5]++;
+    else if (cname === '顺手牵羊' || cname === '过河拆桥' || cname === '知己知彼') seen[6]++;
+    else if (cname === '无中生有' || cname === '以逸待劳' || cname === '远交近攻') seen[7]++;
+  };
+
+  for (let i = 0; i < g.discard.length; i++) countCardId(g.discard[i]);
+  for (let i = 0; i < g.table.length; i++) countCardId(g.table[i]);
+  for (let i = 0; i < g.players.length; i++) {
+    const p = g.players[i];
+    for (let k = 0; k < p.equip.length; k++) countCardId(p.equip[k]);
+    for (let k = 0; k < p.judge.length; k++) countCardId(p.judge[k]);
+    if (i === selfSeat || (isComp && teammateHand(g, selfSeat, i))) {
+      for (let k = 0; k < p.hand.length; k++) countCardId(p.hand[k]);
+    }
+  }
+  for (let k = 0; k < 8; k++) {
+    gf[gOff + baseOffset + k] = clamp01((exp[k] - seen[k]) / exp[k]);
+  }
+}
+
+function writeDeepResolutionGlobals(
+  g: Game,
+  res: ReturnType<typeof Object> | undefined,
+  prompt: string,
+  promptType: number,
+  options: NonNullable<Game['decision']>['options'],
+  gf: Float32Array,
+  gOff: number,
+  baseOffset: number,
+): void {
+  const stackLen = g.resolutionStack?.length ? g.resolutionStack.length : (res ? 1 : 0);
+  const r = res as { counter?: { depth?: number } | null; remaining?: number } | undefined;
+  gf[gOff + baseOffset + 0] = clamp01(stackLen / 4);
+  gf[gOff + baseOffset + 1] = clamp01((r?.counter?.depth ?? 0) / 3);
+  gf[gOff + baseOffset + 2] = clamp01((r?.remaining ?? 0) / 4);
+  gf[gOff + baseOffset + 3] = promptType === 18 || prompt.includes('濒死') || prompt.includes('求桃') ? 1 : 0;
+  gf[gOff + baseOffset + 4] = promptType === 13 || prompt.includes('改判') || prompt.includes('鬼才') || prompt.includes('鬼道') ? 1 : 0;
+  gf[gOff + baseOffset + 5] = promptType === 7 || prompt.includes('无懈') || r?.counter != null ? 1 : 0;
+  let hasAdd = false, hasCancel = false;
+  for (let i = 0; i < options.length; i++) {
+    const oid = options[i].id;
+    if (oid === 'done' || oid.startsWith('add:')) hasAdd = true;
+    if (oid === 'cancel' || oid === 'pass') hasCancel = true;
+  }
+  gf[gOff + baseOffset + 6] = hasAdd ? 1 : 0;
+  gf[gOff + baseOffset + 7] = hasCancel ? 1 : 0;
+}
+
+function computePublicKnownHands(g: Game): { knownCount: number[]; knownDefCount: number[] } {
+  const n = g.players.length;
+  const bySeat = Array.from({ length: n }, () => new Map<number, string>());
+  const owner = new Map<number, number>();
+  const nonHand = new Set<number>([...g.discard, ...g.table]);
+  for (let i = 0; i < n; i++) {
+    const p = g.players[i];
+    for (let k = 0; k < p.equip.length; k++) nonHand.add(p.equip[k]);
+    for (let k = 0; k < p.judge.length; k++) nonHand.add(p.judge[k]);
+  }
+  if (g.reveals) {
+    for (let i = 0; i < g.reveals.length; i++) {
+      const rv = g.reveals[i];
+      const s = rv.seat;
+      if (s === undefined || s < 0 || s >= n) continue;
+      if (rv.step === 'pick' || rv.step === 'show' || rv.step === 'replace') {
+        for (let k = 0; k < rv.cards.length; k++) {
+          const c = rv.cards[k];
+          if (typeof c.id !== 'number') continue;
+          const prev = owner.get(c.id);
+          if (prev !== undefined && prev !== s) bySeat[prev].delete(c.id);
+          owner.set(c.id, s);
+          bySeat[s].set(c.id, c.name);
+        }
+      } else if (rv.step === 'use' || rv.step === 'respond' || rv.step === 'discard' || rv.step === 'judge') {
+        for (let k = 0; k < rv.cards.length; k++) {
+          const c = rv.cards[k];
+          if (typeof c.id !== 'number') continue;
+          bySeat[s].delete(c.id);
+          const prev = owner.get(c.id);
+          if (prev !== undefined) {
+            bySeat[prev].delete(c.id);
+            owner.delete(c.id);
+          }
+        }
+      }
+    }
+  }
+  const knownCount = new Array<number>(n).fill(0);
+  const knownDefCount = new Array<number>(n).fill(0);
+  for (let i = 0; i < n; i++) {
+    const p = g.players[i];
+    if (!p.alive || p.hand.length === 0) {
+      bySeat[i].clear();
+      continue;
+    }
+    let defCnt = 0;
+    for (const [cid, cname] of bySeat[i]) {
+      if (nonHand.has(cid)) {
+        bySeat[i].delete(cid);
+      } else if (PUBLIC_DEFENSE_NAMES.has(cname)) {
+        defCnt++;
+      }
+    }
+    knownCount[i] = Math.min(p.hand.length, bySeat[i].size);
+    knownDefCount[i] = Math.min(p.hand.length, defCnt);
+  }
+  return { knownCount, knownDefCount };
+}
+
+function writePairwiseMatrix(
+  g: Game,
+  selfSeat: number,
+  pf: Float32Array,
+  pfOff: number,
+  modeTag: 'identity' | 'kingdoms' | 'comp',
+  visRolesOrFac: readonly string[],
+  lordAlign: readonly number[],
+  lordSeat: number,
+  ambitionRisk: boolean,
+): void {
+  const n = g.players.length;
+  pf.fill(0, pfOff, pfOff + MAX_SEATS * MAX_SEATS * PAIR_FLOAT_DIM);
+  const rawCounts = new Float32Array(MAX_SEATS * MAX_SEATS * 7);
+  const events = g.events;
+  if (events) {
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const fAbs = ev.from;
+      const tAbs = ev.to;
+      if (fAbs === undefined || tAbs === undefined || fAbs === tAbs || fAbs < 0 || fAbs >= n || tAbs < 0 || tAbs >= n) {
+        continue;
+      }
+      const fRel = (fAbs - selfSeat + n) % n;
+      const tRel = (tAbs - selfSeat + n) % n;
+      const idx7 = (fRel * MAX_SEATS + tRel) * 7;
+      const lbl = ev.label ?? '';
+      if (ev.type === 'damage') {
+        rawCounts[idx7 + 0] += Math.max(1, ev.amount ?? 1);
+      } else if (ev.type === 'heal') {
+        rawCounts[idx7 + 1] += Math.max(1, ev.amount ?? 1);
+      } else if (ev.type === 'card' && PAIR_OFFENSIVE_CARDS.has(lbl)) {
+        if (!ev.stage || ev.stage === 'target') rawCounts[idx7 + 2] += 1;
+      } else if (ev.type === 'card' && PAIR_CONTROL_CARDS.has(lbl)) {
+        if (!ev.stage || ev.stage === 'target') rawCounts[idx7 + 3] += 1;
+      }
+      if ((ev.type === 'card' && lbl.startsWith('无懈可击')) || ev.stage === 'counter' || ev.result === 'countered') {
+        rawCounts[idx7 + 4] += 1;
+      }
+      if (ev.type === 'skill') {
+        if (ALIGN_HELPFUL_SKILLS.has(lbl)) rawCounts[idx7 + 5] += 1;
+        else rawCounts[idx7 + 6] += 1;
+      }
+    }
+  }
+  const scales = [5, 3, 5, 4, 3, 4, 4];
+  for (let sr = 0; sr < n; sr++) {
+    const sAbs = (selfSeat + sr) % n;
+    const sSide = visRolesOrFac[sAbs];
+    for (let dr = 0; dr < n; dr++) {
+      const dAbs = (selfSeat + dr) % n;
+      const dSide = visRolesOrFac[dAbs];
+      const base7 = (sr * MAX_SEATS + dr) * 7;
+      const baseP = pfOff + (sr * MAX_SEATS + dr) * PAIR_FLOAT_DIM;
+      for (let c = 0; c < 7; c++) {
+        pf[baseP + c] = clamp01(rawCounts[base7 + c] / scales[c]);
+      }
+      let sameSide = 0;
+      let oppSide = 0;
+      let focus = 0;
+      if (sr === dr) {
+        sameSide = 1;
+      } else if (modeTag === 'comp') {
+        sameSide = sSide && sSide === dSide ? 1 : 0;
+        oppSide = sSide && dSide && sSide !== dSide ? 1 : 0;
+        focus = g.mode === 'team3v3' && (dAbs === 1 || dAbs === 4) ? 1 : 0;
+      } else if (modeTag === 'kingdoms') {
+        const sAmb = sSide === '野心家';
+        const dAmb = dSide === '野心家';
+        sameSide = sSide && dSide && !sAmb && !dAmb && sSide === dSide ? 1 : 0;
+        oppSide = sAmb || dAmb || (sSide && dSide && sSide !== dSide) ? 1 : 0;
+        focus = dAmb ? 1 : (!dSide ? (ambitionRisk ? 0.8 : 0.4) : 0);
+      } else {
+        const prod = lordAlign[sAbs] * lordAlign[dAbs];
+        sameSide = prod >= 0.35 ? 1 : 0;
+        oppSide = prod <= -0.35 ? 1 : 0;
+        focus = dAbs === lordSeat && lordSeat >= 0 ? clamp01(Math.max(0, -lordAlign[sAbs])) : 0;
+      }
+      pf[baseP + 7] = sameSide;
+      pf[baseP + 8] = oppSide;
+      pf[baseP + 9] = focus;
+    }
+  }
+}
+
+/**
+ * Persistent zero-leak public alignment tracker across the entire match history.
+ * Outputs { lordAlign, relAlign } in [-1, 1] using ONLY public events and publicly visible roles.
+ */
+function computePublicAlignment(
+  events: Game['events'] | undefined,
+  players: Game['players'],
+  visRolesByAbs: readonly string[],
+  selfSeat: number,
+): { lordAlign: number[]; relAlign: number[] } {
+  const n = players.length;
+  const lordAlign = new Array<number>(n).fill(0);
+  const lord = players.findIndex((p) => p.role === '主公');
+  if (lord >= 0) lordAlign[lord] = 1.0;
+
+  if (events) {
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const from = ev.from;
+      const to = ev.to;
+      if (from === undefined || to === undefined || from === to || from < 0 || from >= n || to < 0 || to >= n) {
+        continue;
+      }
+      if (ev.type === 'damage') {
+        if (to === lord) lordAlign[from] -= 0.75;
+        else if (lordAlign[to] <= -0.3) lordAlign[from] += 0.38;
+        else if (lordAlign[to] >= 0.3 && from !== lord) lordAlign[from] -= 0.3;
+      } else if (ev.type === 'heal') {
+        if (to === lord) lordAlign[from] += 0.8;
+        else if (lordAlign[to] <= -0.3) lordAlign[from] -= 0.5;
+        else if (lordAlign[to] >= 0.35) lordAlign[from] += 0.35;
+      } else if (ev.type === 'card' && ALIGN_ATTACK_CARDS.has(ev.label)) {
+        if (ev.stage && ev.stage !== 'target') continue;
+        if (to === lord) lordAlign[from] -= 0.55;
+        else if (lordAlign[to] <= -0.3) lordAlign[from] += 0.25;
+        else if (lordAlign[to] >= 0.35 && from !== lord) lordAlign[from] -= 0.2;
+      } else if (ev.type === 'skill') {
+        if (ALIGN_HELPFUL_SKILLS.has(ev.label)) {
+          if (to === lord) lordAlign[from] += 0.5;
+          else if (lordAlign[to] <= -0.3) lordAlign[from] -= 0.35;
+          else if (lordAlign[to] >= 0.35) lordAlign[from] += 0.25;
+        } else {
+          if (to === lord) lordAlign[from] -= 0.45;
+          else if (lordAlign[to] <= -0.3) lordAlign[from] += 0.22;
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    const r = visRolesByAbs[i];
+    if (r === '主公' || r === '忠臣') lordAlign[i] = 1.0;
+    else if (r === '反贼') lordAlign[i] = -1.0;
+    else if (r === '内奸') lordAlign[i] = -0.15;
+    else lordAlign[i] = Math.max(-1, Math.min(1, lordAlign[i]));
+  }
+  const myRole = players[selfSeat]?.role;
+  if (myRole === '主公' || myRole === '忠臣') lordAlign[selfSeat] = 1.0;
+  else if (myRole === '反贼') lordAlign[selfSeat] = -1.0;
+
+  const relAlign = new Array<number>(n).fill(0);
+  const aliveOthers = players.filter((p, idx) => idx !== selfSeat && p.alive).length;
+  for (let i = 0; i < n; i++) {
+    if (i === selfSeat) {
+      relAlign[i] = 1.0;
+    } else if (myRole === '主公' || myRole === '忠臣') {
+      relAlign[i] = lordAlign[i];
+    } else if (myRole === '反贼') {
+      relAlign[i] = -lordAlign[i];
+    } else if (aliveOthers <= 1) {
+      relAlign[i] = -1.0;
+    } else if (i === lord) {
+      relAlign[i] = players[lord].hp <= 2 ? 0.8 : -0.15;
+    } else {
+      relAlign[i] = -Math.abs(lordAlign[i]) * 0.5 - 0.1;
+    }
+  }
+  return { lordAlign, relAlign };
+}
+
 /**
  * Zero-clone direct legal featurizer writing straight into pre-allocated TypedArrays at slot `envIdx`.
  * Strictly enforces identical seat-only legal visibility rules as `view(g, seat, false)`.
@@ -212,7 +554,7 @@ export function encodeDecisionInto(
   gf[gOff + 20] = res && res.source === seat ? 1 : 0;
   gf[gOff + 21] = res && res.currentTarget === seat ? 1 : 0;
   gf[gOff + 22] = res && res.counter ? 1 : 0;
-  gf[gOff + 23] = promptType / 18;
+  gf[gOff + 23] = Math.min(1.5, promptType / 18);
   gf[gOff + 24] = d.privateResponse ? 1 : 0;
   gf[gOff + 25] = deadRebels / 4;
   gf[gOff + 26] = deadLoyalists / 2;
@@ -249,6 +591,8 @@ export function encodeDecisionInto(
   gf[gOff + 37] = hasCrossbow ? 1 : 0;
   gf[gOff + 38] = clamp01((aliveCount - 1) / 4);
   gf[gOff + 39] = lordHpRatio;
+  writeRemainingKeyCardRatios(g, seat, gf, gOff, 40, false, false);
+  writeDeepResolutionGlobals(g, res, d.prompt, promptType, d.options, gf, gOff, 48);
 
   // --- 2. Seat features rotated so rel=0 is self ---
   const siOff = envIdx * MAX_SEATS * SEAT_INT_DIM;
@@ -332,6 +676,34 @@ export function encodeDecisionInto(
     sf[fBase + 15] = res && res.currentTarget === abs ? 1 : 0;
   }
 
+  const { knownCount, knownDefCount } = computePublicKnownHands(g);
+  const { lordAlign, relAlign } = computePublicAlignment(g.events, g.players, visRolesByAbs, seat);
+  const lordAbs = g.players.findIndex((p) => p.role === '主公');
+  for (let rel = 0; rel < n; rel++) {
+    const abs = (seat + rel) % n;
+    const fBase = sfOff + rel * SEAT_FLOAT_DIM;
+    const ra = relAlign[abs];
+    sf[fBase + 16] = clamp01((lordAlign[abs] + 1) * 0.5);
+    sf[fBase + 17] = clamp01((ra + 1) * 0.5);
+    sf[fBase + 18] = ra >= 0.35 ? 1 : 0;
+    sf[fBase + 19] = ra <= -0.35 ? 1 : 0;
+    sf[fBase + 20] = clamp01(knownCount[abs] / 4);
+    sf[fBase + 21] = clamp01(knownDefCount[abs] / 2);
+    sf[fBase + 22] = hasLimitedUsed(g.players[abs].flags) ? 1 : 0;
+    sf[fBase + 23] = hasAwakened(g.players[abs].flags) ? 1 : 0;
+  }
+  writePairwiseMatrix(
+    g,
+    seat,
+    bufs.pairFloats,
+    envIdx * MAX_SEATS * MAX_SEATS * PAIR_FLOAT_DIM,
+    'identity',
+    visRolesByAbs,
+    lordAlign,
+    lordAbs,
+    false,
+  );
+
   // --- 3. Own hand cards ---
   const hiOff = envIdx * MAX_HAND * HAND_INT_DIM;
   const hi = bufs.handInts;
@@ -400,6 +772,7 @@ export function encodeDecisionInto(
   }
 
   let validCount = 0;
+  const promptSkillSym = extractPromptSkillId(d.prompt, false);
   for (let k = 0; k < numOpts; k++) {
     const o = rawOptions[k];
     const colon = o.id.indexOf(':');
@@ -430,6 +803,7 @@ export function encodeDecisionInto(
     oi[iBase + 4] = tRel;
     oi[iBase + 5] = symId;
     oi[iBase + 6] = promptType;
+    oi[iBase + 7] = promptSkillSym;
 
     const blocked = hasEnd && o.id !== 'end' && blockedPlayOpts && blockedPlayOpts.has(o.id);
     of[fBase + 0] = blocked ? 0 : 1;
@@ -441,8 +815,11 @@ export function encodeDecisionInto(
     if (targetAbs !== undefined && targetAbs >= 0 && targetAbs < n) {
       const tVisRole = visRolesByAbs[targetAbs];
       const tPlayer = g.players[targetAbs];
-      of[fBase + 4] = isKnownIdentityAlly(selfP.role, tVisRole, targetAbs === seat) ? 1 : 0;
-      of[fBase + 5] = isKnownIdentityEnemy(selfP.role, tVisRole, targetAbs === seat) ? 1 : 0;
+      const tRelAlign = relAlign[targetAbs];
+      const knownA = isKnownIdentityAlly(selfP.role, tVisRole, targetAbs === seat) ? 1 : 0;
+      const knownE = isKnownIdentityEnemy(selfP.role, tVisRole, targetAbs === seat) ? 1 : 0;
+      of[fBase + 4] = Math.max(knownA, clamp01(Math.max(0, tRelAlign)));
+      of[fBase + 5] = Math.max(knownE, clamp01(Math.max(0, -tRelAlign)));
       of[fBase + 6] = tPlayer.alive && tPlayer.hp <= 1 ? 1 : 0;
     }
     of[fBase + 7] = selfP.hp < selfP.maxHp && cardObj?.name === '桃' ? 1 : 0;
@@ -553,7 +930,7 @@ export function encodeKingdomDecisionInto(
   gf[gOff + 20] = res && res.source === seat ? 1 : 0;
   gf[gOff + 21] = res && res.currentTarget === seat ? 1 : 0;
   gf[gOff + 22] = res && res.counter ? 1 : 0;
-  gf[gOff + 23] = promptType / 18;
+  gf[gOff + 23] = Math.min(1.5, promptType / 18);
   gf[gOff + 24] = iAmAmbitionist ? 1 : 0;
   gf[gOff + 25] = n > 0 ? revealedCount / n : 0;
   gf[gOff + 26] = n > 0 ? sameFactionRevealed / n : 0;
@@ -585,8 +962,10 @@ export function encodeKingdomDecisionInto(
   gf[gOff + 38] = clamp01((aliveCount - 1) / 7);
   const ambitionistRisk = !selfP.role && !!myPrivateFaction && sameFactionRevealed + 1 > n / 2;
   gf[gOff + 39] = ambitionistRisk ? 1 : 0;
+  writeRemainingKeyCardRatios(g, seat, gf, gOff, 40, true, false);
+  writeDeepResolutionGlobals(g, res, d.prompt, promptType, d.options, gf, gOff, 48);
 
-  // --- 2. Seat features [MAX_SEATS, 10] & [MAX_SEATS, 20] ---
+  // --- 2. Seat features [MAX_SEATS, 10] & [MAX_SEATS, 24] ---
   const siOff = envIdx * MAX_SEATS * KINGDOM_SEAT_INT_DIM;
   const sfOff = envIdx * MAX_SEATS * KINGDOM_SEAT_FLOAT_DIM;
   const si = bufs.seatInts;
@@ -597,6 +976,8 @@ export function encodeKingdomDecisionInto(
   const myRange = selfP.alive ? attackRange(g, seat) : 1;
   const knownAllyByAbs = new Array<boolean>(n).fill(false);
   const knownEnemyByAbs = new Array<boolean>(n).fill(false);
+  const visFacByAbs = new Array<string>(n).fill('');
+  const { knownCount: kgKnownCnt, knownDefCount: kgKnownDefCnt } = computePublicKnownHands(g);
 
   for (let rel = 0; rel < n; rel++) {
     const abs = (seat + rel) % n;
@@ -608,6 +989,7 @@ export function encodeKingdomDecisionInto(
     const visFacStr = gp.role
       ? (gp.role.startsWith('野心家') ? '野心家' : gp.role)
       : (known ? myPrivateFaction : '');
+    visFacByAbs[abs] = visFacStr;
     const visFacId = kgFactionToId.get(visFacStr) ?? 0;
 
     const iBase = siOff + rel * KINGDOM_SEAT_INT_DIM;
@@ -668,9 +1050,24 @@ export function encodeKingdomDecisionInto(
       rel !== 0 && !!gp.role && (iAmAmbitionist || gp.role.startsWith('野心家') || (!!myEffectiveSide && gp.role !== myEffectiveSide));
     sf[fBase + 18] = isKnownAlly ? 1 : 0;
     sf[fBase + 19] = isKnownEnemy ? 1 : 0;
+    sf[fBase + 20] = clamp01(kgKnownCnt[abs] / 4);
+    sf[fBase + 21] = clamp01(kgKnownDefCnt[abs] / 2);
+    sf[fBase + 22] = hasLimitedUsed(gp.flags) ? 1 : 0;
+    sf[fBase + 23] = k?.headShown && k?.deputyShown ? 1 : 0;
     knownAllyByAbs[abs] = isKnownAlly;
     knownEnemyByAbs[abs] = isKnownEnemy;
   }
+  writePairwiseMatrix(
+    g,
+    seat,
+    bufs.pairFloats,
+    envIdx * MAX_SEATS * MAX_SEATS * PAIR_FLOAT_DIM,
+    'kingdoms',
+    visFacByAbs,
+    new Array<number>(n).fill(0),
+    -1,
+    ambitionistRisk,
+  );
 
   // --- 3. Own hand cards ---
   const hiOff = envIdx * MAX_HAND * HAND_INT_DIM;
@@ -740,6 +1137,7 @@ export function encodeKingdomDecisionInto(
   }
 
   let validCount = 0;
+  const kgPromptSkillSym = extractPromptSkillId(d.prompt, true);
   for (let k = 0; k < numOpts; k++) {
     const o = rawOptions[k];
     const colon = o.id.indexOf(':');
@@ -794,6 +1192,7 @@ export function encodeKingdomDecisionInto(
     oi[iBase + 4] = tRel;
     oi[iBase + 5] = symId;
     oi[iBase + 6] = promptType;
+    oi[iBase + 7] = kgPromptSkillSym;
 
     const blocked = hasEnd && o.id !== 'end' && blockedPlayOpts && blockedPlayOpts.has(o.id);
     of[fBase + 0] = blocked ? 0 : 1;
@@ -924,7 +1323,7 @@ export function encodeCompetitiveDecisionInto(
   gf[gOff + 20] = res && res.source === seat ? 1 : 0;
   gf[gOff + 21] = res && res.currentTarget === seat ? 1 : 0;
   gf[gOff + 22] = res && res.counter ? 1 : 0;
-  gf[gOff + 23] = promptType / 18;
+  gf[gOff + 23] = Math.min(1.5, promptType / 18);
   gf[gOff + 24] = isCommander(seat) ? 1 : 0;
 
   const myReserves = isDuel && comp ? (comp.lineup[seat]?.length ?? 0) : 0;
@@ -970,8 +1369,10 @@ export function encodeCompetitiveDecisionInto(
   } else {
     gf[gOff + 39] = clamp01(0.5 + (allyHpSum - enemyHpSum) / 10);
   }
+  writeRemainingKeyCardRatios(g, seat, gf, gOff, 40, false, true);
+  writeDeepResolutionGlobals(g, res, d.prompt, promptType, d.options, gf, gOff, 48);
 
-  // --- 2. Seat features rotated around self [MAX_SEATS, 9] & [MAX_SEATS, 24] ---
+  // --- 2. Seat features rotated around self [MAX_SEATS, 9] & [MAX_SEATS, 28] ---
   const siOff = envIdx * MAX_SEATS * SEAT_INT_DIM;
   const sfOff = envIdx * MAX_SEATS * COMP_SEAT_FLOAT_DIM;
   const si = bufs.seatInts;
@@ -981,6 +1382,8 @@ export function encodeCompetitiveDecisionInto(
 
   const myRange = selfP.alive ? attackRange(g, seat) : 1;
   const isDraft = g.phase === '选将';
+  const compRolesByAbs = g.players.map((p) => p.role);
+  const { knownCount: compKnownCnt, knownDefCount: compKnownDefCnt } = computePublicKnownHands(g);
 
   for (let rel = 0; rel < n; rel++) {
     const abs = (seat + rel) % n;
@@ -1061,7 +1464,22 @@ export function encodeCompetitiveDecisionInto(
       sf[fBase + 22] = clamp01(aDodge / 4);
       sf[fBase + 23] = clamp01(aSave / 4);
     }
+    sf[fBase + 24] = clamp01(compKnownCnt[abs] / 4);
+    sf[fBase + 25] = clamp01(compKnownDefCnt[abs] / 2);
+    sf[fBase + 26] = hasLimitedUsed(gp.flags) ? 1 : 0;
+    sf[fBase + 27] = hasAwakened(gp.flags) ? 1 : 0;
   }
+  writePairwiseMatrix(
+    g,
+    seat,
+    bufs.pairFloats,
+    envIdx * MAX_SEATS * MAX_SEATS * PAIR_FLOAT_DIM,
+    'comp',
+    compRolesByAbs,
+    new Array<number>(n).fill(0),
+    -1,
+    false,
+  );
 
   // --- 3. Own hand cards ---
   const hiOff = envIdx * MAX_HAND * HAND_INT_DIM;
@@ -1134,6 +1552,7 @@ export function encodeCompetitiveDecisionInto(
   }
 
   let validCount = 0;
+  const compPromptSkillSym = extractPromptSkillId(d.prompt, false);
   for (let k = 0; k < numOpts; k++) {
     const o = rawOptions[k];
     const colon = o.id.indexOf(':');
@@ -1171,6 +1590,7 @@ export function encodeCompetitiveDecisionInto(
     oi[iBase + 4] = tRel;
     oi[iBase + 5] = symId;
     oi[iBase + 6] = promptType;
+    oi[iBase + 7] = compPromptSkillSym;
 
     const blocked = hasEnd && o.id !== 'end' && blockedPlayOpts && blockedPlayOpts.has(o.id);
     of[fBase + 0] = blocked ? 0 : 1;
@@ -1269,12 +1689,105 @@ export function encodeDecision(g: Game, includePrivileged = false): EncodedStep 
     eventInts: Array.from(buf.eventInts),
     optInts: Array.from(buf.optInts),
     optFloats: Array.from(buf.optFloats),
+    pairFloats: Array.from(buf.pairFloats),
   };
   if (includePrivileged) {
     out.trueRoles = Array.from(buf.trueRoles);
     out.omniSeatFloats = Array.from(buf.omniSeatFloats);
   }
   return out;
+}
+
+/**
+ * Serializes strict public-legal view of Game + Decision matching HTTP /decide payloads,
+ * enabling automated TS <-> Python feature parity verification.
+ */
+export function exportPublicTableSnapshot(g: Game, seat = g.decision?.seat ?? 0) {
+  const n = g.players.length;
+  const selfP = g.players[seat];
+  const isKg = g.mode === 'kingdoms';
+  const isComp = isCompetitiveMode(g.mode);
+  const isDraft = g.phase === '选将';
+  const freeDraft = g.draftMode === 'free';
+  let rulesetHeroes: ReturnType<typeof heroesForRuleset> | null = null;
+  const mapCard = (cid: number) => {
+    const c = g.cards[cid];
+    return c ? { id: c.id, name: c.name, suit: c.suit, rank: c.rank } : null;
+  };
+  const players = g.players.map((p, abs) => {
+    const known = abs === seat || !!g.winner || (isComp && teammateHand(g, seat, abs));
+    const showHero = isKg ? !isDraft : (!isDraft || known || p.role === '主公' || freeDraft);
+    let visFaction = showHero ? p.faction : '';
+    if (!isKg && !isComp && isDraft && freeDraft && !known && p.hero) {
+      rulesetHeroes ??= heroesForRuleset(g.ruleset);
+      visFaction = rulesetHeroes.find((h) => h.name === p.hero)?.faction ?? '';
+    }
+    const visRole = isComp
+      ? p.role
+      : isKg
+        ? p.role
+        : (known || !p.alive || p.role === '主公' ? p.role : '');
+    const k = p.kingdom;
+    return {
+      seat: abs,
+      name: p.name,
+      hero: isKg ? '' : (showHero ? p.hero : ''),
+      faction: visFaction,
+      hp: isKg || showHero ? p.hp : 0,
+      maxHp: isKg || showHero ? p.maxHp : 0,
+      alive: p.alive,
+      role: visRole,
+      handCount: p.hand.length,
+      hand: known ? p.hand.map(mapCard).filter(Boolean) : [],
+      equip: p.equip.map(mapCard).filter(Boolean),
+      judge: p.judge.map((jid) => {
+        const c = g.cards[jid];
+        if (!c) return null;
+        return { id: c.id, name: p.flags.delayedAs?.[jid] ?? c.name, suit: c.suit, rank: c.rank };
+      }).filter(Boolean),
+      flipped: !!p.flags.flipped,
+      chained: !!p.flags.chained,
+      silenced: !!p.flags.silenced,
+      limitedUsed: hasLimitedUsed(p.flags),
+      awakened: hasAwakened(p.flags),
+      skills: showHero ? (p.hero === '马超' || p.hero === '庞德' || p.hero === '界马超' ? ['马术'] : []) : [],
+      ...(k
+        ? {
+            kingdom: {
+              head: known || k.headShown ? k.head : '',
+              deputy: known || k.deputyShown ? k.deputy : '',
+              headShown: k.headShown,
+              deputyShown: k.deputyShown,
+            },
+          }
+        : {}),
+    };
+  });
+  return {
+    mode: g.mode ?? 'identity',
+    ruleset: g.ruleset ?? 'standard',
+    totalCards: g.cards.length,
+    phase: g.phase,
+    round: g.round,
+    active: g.active,
+    turn: { slashes: g.turn?.slashes ?? 0 },
+    deckCount: g.pile.length,
+    discardCount: g.discard.length,
+    discardCards: g.discard.map(mapCard).filter(Boolean),
+    tableCards: g.table.map(mapCard).filter(Boolean),
+    kingdomFirstReveal: !!g.kingdomFirstReveal,
+    reveals: structuredClone(g.reveals ?? []),
+    events: structuredClone(g.events ?? []),
+    resolving: structuredClone(g.resolutionStack?.length ? g.resolutionStack : (g.lastResolution ? [g.lastResolution] : null)),
+    competition: g.competition
+      ? {
+          acted: [...(g.competition.acted ?? [])],
+          rosters: g.players.map((_, idx) => ({ remaining: g.competition!.lineup[idx]?.length ?? 0 })),
+        }
+      : null,
+    yourSeat: seat,
+    players,
+  };
 }
 
 export function kingdomWinReward(g: Game, seat: number, winner: string | null): number {

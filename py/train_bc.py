@@ -25,6 +25,9 @@ def load_bc_dataset(data_dir: Path) -> tuple[dict, dict[str, np.ndarray]]:
         "event_ints": np.fromfile(data_dir / "event_ints.i16", dtype=np.int16).reshape(n, v["maxEvents"], v["eventIntDim"]),
         "opt_ints": np.fromfile(data_dir / "opt_ints.i16", dtype=np.int16).reshape(n, v["maxOptions"], v["optIntDim"]),
         "opt_floats": np.fromfile(data_dir / "opt_floats.f32", dtype=np.float32).reshape(n, v["maxOptions"], v["optFloatDim"]),
+        "pair_floats": np.fromfile(data_dir / "pair_floats.f32", dtype=np.float32).reshape(
+            n, v["maxSeats"], v["maxSeats"], v.get("pairFloatDim", 10)
+        ),
         "true_roles": np.fromfile(data_dir / "true_roles.i8", dtype=np.int8).reshape(n, v["maxSeats"]),
         "omni_seat_floats": np.fromfile(data_dir / "omni_seat_floats.f32", dtype=np.float32).reshape(n, v["maxSeats"], v["omniSeatFloatDim"]),
         "actions": np.fromfile(data_dir / "actions.i16", dtype=np.int16).reshape(n),
@@ -55,12 +58,15 @@ def main() -> None:
     parser.add_argument("--data", type=Path, default=Path("ink-sanguosha-ai/data/bc"))
     parser.add_argument("--out", type=Path, default=Path("ink-sanguosha-ai/checkpoints/bc_latest.pt"))
     parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--init-backbone", type=Path, default=None)
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--belief-coef", type=float, default=0.5)
     parser.add_argument("--d-model", type=int, default=256)
     parser.add_argument("--nhead", type=int, default=8)
-    parser.add_argument("--num-layers", type=int, default=4)
+    parser.add_argument("--num-layers", type=int, default=6)
+    parser.add_argument("--ffn-mult", type=int, default=4)
+    parser.add_argument("--critic-dim", type=int, default=384)
     parser.add_argument("--no-cand-attn", action="store_true")
     args = parser.parse_args()
 
@@ -77,8 +83,21 @@ def main() -> None:
         d_model=args.d_model,
         nhead=args.nhead,
         num_layers=args.num_layers,
+        ffn_mult=args.ffn_mult,
         cand_attn=not args.no_cand_attn,
+        critic_dim=args.critic_dim,
     ).to(device)
+    if args.init_backbone and args.init_backbone.exists():
+        src = torch.load(args.init_backbone, map_location=device, weights_only=False)
+        src_sd = src["model"]
+        cur_sd = net.state_dict()
+        loaded = 0
+        for k, val in src_sd.items():
+            if k in cur_sd and cur_sd[k].shape == val.shape and cur_sd[k].dtype == val.dtype:
+                cur_sd[k] = val.to(device)
+                loaded += 1
+        net.load_state_dict(cur_sd)
+        print(f"BC initialized {loaded} shape-matched backbone tensors from {args.init_backbone}", flush=True)
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -95,6 +114,7 @@ def main() -> None:
             "event_ints": torch.from_numpy(data["event_ints"][indices]).long().to(device, non_blocking=True),
             "opt_ints": torch.from_numpy(data["opt_ints"][indices]).long().to(device, non_blocking=True),
             "opt_floats": torch.from_numpy(data["opt_floats"][indices]).to(device, non_blocking=True),
+            "pair_floats": torch.from_numpy(data["pair_floats"][indices]).to(device, non_blocking=True),
             "true_roles": torch.from_numpy(data["true_roles"][indices]).long().to(device, non_blocking=True),
             "omni_seat_floats": torch.from_numpy(data["omni_seat_floats"][indices]).to(device, non_blocking=True),
             "actions": torch.from_numpy(data["actions"][indices]).long().to(device, non_blocking=True),
@@ -127,10 +147,14 @@ def main() -> None:
                 out = net(
                     b["global_feats"], b["seat_ints"], b["seat_floats"],
                     b["hand_ints"], b["event_ints"], b["opt_ints"], b["opt_floats"],
-                    b["omni_seat_floats"],
+                    b["omni_seat_floats"], pair_floats=b["pair_floats"],
                 )
                 act_loss = F.cross_entropy(out["logits"], b["actions"])
-                val_loss = F.mse_loss(out["value"], b["value_targets"])
+                val_loss = (
+                    F.mse_loss(out["value"], b["value_targets"])
+                    + 0.5 * F.mse_loss(out["v_pub"], b["value_targets"])
+                    + 0.5 * F.mse_loss(out["v_pub"], out["value"].detach())
+                )
                 valid_m = b["opt_floats"][:, :, 0] > 0.5
                 z_loss = 1e-4 * out["logits"][valid_m].pow(2).mean() if valid_m.any() else torch.zeros((), device=device)
                 if args.belief_coef > 0:
@@ -174,7 +198,7 @@ def main() -> None:
                     out = net(
                         b["global_feats"], b["seat_ints"], b["seat_floats"],
                         b["hand_ints"], b["event_ints"], b["opt_ints"], b["opt_floats"],
-                        b["omni_seat_floats"],
+                        b["omni_seat_floats"], pair_floats=b["pair_floats"],
                     )
                     v_ce = F.cross_entropy(out["logits"], b["actions"])
                 if not torch.isfinite(v_ce):

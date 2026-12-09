@@ -139,11 +139,21 @@ def _parse_rank(val: Any) -> int:
 def _classify_prompt(prompt: str) -> int:
     if not prompt:
         return 0
-    if "选择你的武将" in prompt or "选将" in prompt:
+    if any(k in prompt for k in ("选择你的武将", "选将", "轮选", "出场武将", "布阵", "先后")):
         return 1
+    if "转移" in prompt or "流离" in prompt:
+        return 19
+    if "多张" in prompt or "任意张" in prompt or ("选择手牌" in prompt and "确定" in prompt):
+        return 20
+    if "限定技" in prompt or "觉醒" in prompt:
+        return 21
+    if "拼点" in prompt:
+        return 22
+    if "重铸" in prompt or "铁索" in prompt:
+        return 23
     if "出牌阶段" in prompt:
         return 2
-    if "选择目标" in prompt or "指定" in prompt or "目标" in prompt:
+    if any(k in prompt for k in ("选择目标", "指定", "目标", "行动权", "先行动")):
         return 3
     if "闪" in prompt:
         return 4
@@ -202,14 +212,186 @@ def _is_known_identity_enemy(self_role: str, target_role: str, same_seat: bool) 
     return False
 
 
+_ALIGN_ATTACK_CARDS = {
+    "杀", "火杀", "雷杀", "决斗", "火攻", "乐不思蜀", "兵粮寸断", "顺手牵羊", "过河拆桥", "铁索连环",
+}
+_ALIGN_HELPFUL_SKILLS = {
+    "仁德", "青囊", "结姻", "护驾", "激将", "救援", "黄天", "颂威", "暴虐",
+    "遗计", "节命", "补益", "举荐", "安恤", "直谏", "好施", "恩怨", "甘露", "明策", "授印",
+}
+
+
+def _compute_public_alignment(
+    pub_events: list[dict[str, Any]],
+    players: list[dict[str, Any]],
+    self_seat: int,
+) -> tuple[list[float], list[float]]:
+    n = len(players)
+    lord_align = [0.0] * n
+    lord = next((i for i, p in enumerate(players) if str(p.get("role") or "") == "主公"), -1)
+    if lord >= 0:
+        lord_align[lord] = 1.0
+
+    for ev in pub_events:
+        efrom = ev.get("from")
+        eto = ev.get("to")
+        if not isinstance(efrom, int) or not isinstance(eto, int) or efrom == eto or not (0 <= efrom < n and 0 <= eto < n):
+            continue
+        etype = str(ev.get("type") or "")
+        lbl = str(ev.get("label") or "")
+        stage = str(ev.get("stage") or "")
+        if etype == "damage":
+            if eto == lord:
+                lord_align[efrom] -= 0.75
+            elif lord_align[eto] <= -0.3:
+                lord_align[efrom] += 0.38
+            elif lord_align[eto] >= 0.3 and efrom != lord:
+                lord_align[efrom] -= 0.30
+        elif etype == "heal":
+            if eto == lord:
+                lord_align[efrom] += 0.80
+            elif lord_align[eto] <= -0.3:
+                lord_align[efrom] -= 0.50
+            elif lord_align[eto] >= 0.35:
+                lord_align[efrom] += 0.35
+        elif etype == "card" and lbl in _ALIGN_ATTACK_CARDS:
+            if stage and stage != "target":
+                continue
+            if eto == lord:
+                lord_align[efrom] -= 0.55
+            elif lord_align[eto] <= -0.3:
+                lord_align[efrom] += 0.25
+            elif lord_align[eto] >= 0.35 and efrom != lord:
+                lord_align[efrom] -= 0.20
+        elif etype == "skill":
+            if lbl in _ALIGN_HELPFUL_SKILLS:
+                if eto == lord:
+                    lord_align[efrom] += 0.50
+                elif lord_align[eto] <= -0.3:
+                    lord_align[efrom] -= 0.35
+                elif lord_align[eto] >= 0.35:
+                    lord_align[efrom] += 0.25
+            else:
+                if eto == lord:
+                    lord_align[efrom] -= 0.45
+                elif lord_align[eto] <= -0.3:
+                    lord_align[efrom] += 0.22
+
+    for i, p in enumerate(players):
+        vr = str(p.get("role") or "")
+        if vr in ("主公", "忠臣"):
+            lord_align[i] = 1.0
+        elif vr == "反贼":
+            lord_align[i] = -1.0
+        elif vr == "内奸":
+            lord_align[i] = -0.15
+        else:
+            lord_align[i] = max(-1.0, min(1.0, lord_align[i]))
+
+    my_role = str(players[self_seat].get("role") or "") if 0 <= self_seat < n else ""
+    if my_role in ("主公", "忠臣"):
+        lord_align[self_seat] = 1.0
+    elif my_role == "反贼":
+        lord_align[self_seat] = -1.0
+
+    rel_align = [0.0] * n
+    alive_others = sum(1 for i, p in enumerate(players) if i != self_seat and p.get("alive"))
+    lord_hp = float(players[lord].get("hp", 0)) if lord >= 0 else 5.0
+    for i in range(n):
+        if i == self_seat:
+            rel_align[i] = 1.0
+        elif my_role in ("主公", "忠臣"):
+            rel_align[i] = lord_align[i]
+        elif my_role == "反贼":
+            rel_align[i] = -lord_align[i]
+        elif alive_others <= 1:
+            rel_align[i] = -1.0
+        elif i == lord:
+            rel_align[i] = 0.8 if lord_hp <= 2 else -0.15
+        else:
+            rel_align[i] = -abs(lord_align[i]) * 0.5 - 0.1
+    return lord_align, rel_align
+
+
+def _extract_prompt_skill_id(
+    prompt: str, skill_to_id: dict[str, Any], lookup_sym: Any
+) -> int:
+    if not prompt or not skill_to_id:
+        return 0
+    head = re.split(r"[ ·：:（(]", prompt, maxsplit=1)[0]
+    if head in skill_to_id:
+        return int(lookup_sym(head))
+    m = re.search(r"发动([^\s，,。：:·（(？?！!]{2,6})", prompt)
+    skills_by_len = sorted(skill_to_id.keys(), key=len, reverse=True)
+    if m:
+        chunk = m.group(1)
+        for s in skills_by_len:
+            if s in chunk:
+                return int(lookup_sym(s))
+    for s in skills_by_len:
+        if len(s) >= 2 and s in prompt:
+            return int(lookup_sym(s))
+    return 0
+
+
+_PAIR_OFFENSIVE_CARDS = {"杀", "火杀", "雷杀", "决斗", "火攻"}
+_PAIR_CONTROL_CARDS = {"过河拆桥", "顺手牵羊", "知己知彼", "乐不思蜀", "兵粮寸断", "借刀杀人", "铁索连环"}
+_PUBLIC_DEFENSE_NAMES = {"桃", "闪", "无懈可击", "无懈可击·国", "酒"}
+_SPENT_FLAG_KEYS = (
+    "nirvanaUsed", "chaosUsed", "infernoUsed", "xiong", "blazeUsed",
+    "kingdomXiongyi", "mobileAidUsed", "mobileStall", "btFenwei",
+)
+_AWAKENED_FLAG_KEYS = (
+    "凿险", "魂姿", "若愚", "志继", "拜印", "hongju", "poshi",
+    "mobileAwake", "bt勤学", "bt潜心", "jieChengzhang",
+)
+
+
+def _player_limited_used(p: dict[str, Any]) -> bool:
+    if p.get("limitedUsed"):
+        return True
+    flags = p.get("flags") or {}
+    if isinstance(flags, dict) and any(flags.get(k) for k in _SPENT_FLAG_KEYS):
+        return True
+    return False
+
+
+def _player_awakened(p: dict[str, Any]) -> bool:
+    if p.get("awakened"):
+        return True
+    flags = p.get("flags") or {}
+    if isinstance(flags, dict) and any(flags.get(k) for k in _AWAKENED_FLAG_KEYS):
+        return True
+    for st in (p.get("statuses") or []):
+        if isinstance(st, dict) and str(st.get("id", "")).startswith("awakened-"):
+            return True
+    return False
+
+
 def _fit_feed_to_session(feed: dict[str, np.ndarray], sess: ort.InferenceSession) -> dict[str, np.ndarray]:
-    """Ensure encoded tensor dims match loaded ONNX session inputs (supports both v2 and v3 checkpoints)."""
+    """Ensure encoded tensor dims match loaded ONNX session inputs (supports v2/v3/v4 checkpoints)."""
     expected = {inp.name: inp.shape for inp in sess.get_inputs()}
     out = {}
     for k, arr in feed.items():
-        shp = expected.get(k)
-        if shp and len(shp) == arr.ndim and isinstance(shp[-1], int) and shp[-1] < arr.shape[-1]:
-            out[k] = arr[..., : shp[-1]].copy()
+        if k not in expected:
+            continue
+        shp = expected[k]
+        if len(shp) == arr.ndim:
+            slices: list[Any] = [slice(None)]
+            changed = False
+            for d_idx in range(1, arr.ndim):
+                dim_exp = shp[d_idx]
+                if isinstance(dim_exp, int) and dim_exp < arr.shape[d_idx]:
+                    slices.append(slice(0, dim_exp))
+                    changed = True
+                else:
+                    slices.append(slice(None))
+            arr_sub = arr[tuple(slices)].copy() if changed else arr
+            if k == "opt_ints" and arr_sub.shape[-1] == 7:
+                if arr_sub is arr:
+                    arr_sub = arr_sub.copy()
+                arr_sub[:, :, 6] = np.where(arr_sub[:, :, 6] >= 19, 0, arr_sub[:, :, 6])
+            out[k] = arr_sub
         else:
             out[k] = arr
     return out
@@ -296,16 +478,19 @@ def _encode_from_openai_payload(
     # Resolution
     resolving_raw = table.get("resolving")
     if isinstance(resolving_raw, list):
-        res = resolving_raw[-1] if resolving_raw and isinstance(resolving_raw[-1], dict) else None
+        res_stack = [x for x in resolving_raw if isinstance(x, dict)]
+        res = res_stack[-1] if res_stack else None
     elif isinstance(resolving_raw, dict):
+        res_stack = [resolving_raw]
         res = resolving_raw
     else:
+        res_stack = []
         res = None
 
     mode_str = str(table.get("mode", ""))
     is_kg = int(v.get("seatIntDim", 9)) >= 10
     is_comp = (not is_kg) and (
-        int(v.get("seatFloatDim", 16)) >= 24 or mode_str in ("duel1v1", "team2v2", "team3v3")
+        mode_str in ("duel1v1", "team2v2", "team3v3") or int(v.get("seatFloatDim", 16)) >= 28
     )
     hero_faction = maps.get("heroFaction") or {}
     if is_kg:
@@ -406,7 +591,7 @@ def _encode_from_openai_payload(
     gf[0, 20] = 1.0 if res and res.get("source") == seat else 0.0
     gf[0, 21] = 1.0 if res and res.get("currentTarget") == seat else 0.0
     gf[0, 22] = 1.0 if res and res.get("counter") else 0.0
-    gf[0, 23] = prompt_type / 18.0
+    gf[0, 23] = min(1.5, prompt_type / 18.0)
     if is_comp:
         gf[0, 24] = 1.0 if _is_cmd(seat) else 0.0
         gf[0, 25] = _clamp01(_reserves(seat) / 2.0) if is_duel else 0.0
@@ -424,14 +609,18 @@ def _encode_from_openai_payload(
         gf[0, 27] = float(dead_ren)
     amb_risk = is_kg and (not self_role_str) and bool(my_priv_fac) and (same_fac_rev + 1 > n / 2.0)
 
-    # Extract public events & discard card counts from history.timeline or history list
-    hist_raw = table.get("history")
-    if isinstance(hist_raw, dict):
-        timeline = hist_raw.get("timeline") or []
-    elif isinstance(hist_raw, list):
-        timeline = hist_raw
+    # Extract public events & discard card counts from table.events or history.timeline
+    raw_events_field = table.get("events")
+    if isinstance(raw_events_field, list):
+        timeline = raw_events_field
     else:
-        timeline = []
+        hist_raw = table.get("history")
+        if isinstance(hist_raw, dict):
+            timeline = hist_raw.get("timeline") or []
+        elif isinstance(hist_raw, list):
+            timeline = hist_raw
+        else:
+            timeline = []
     pub_events: list[dict[str, Any]] = []
     d_peach = d_dodge = d_slash = d_null = d_aoe = d_ctrl = d_ind = d_draw2 = 0
     for row in timeline:
@@ -499,6 +688,136 @@ def _encode_from_openai_payload(
         gf[0, 38] = _clamp01((alive_count - 1) / 4.0)
         gf[0, 39] = lord_hp_ratio
 
+    # v4 [40..47] Deterministic remaining deck key-card ratios
+    has_discard_cards = isinstance(table.get("discardCards"), list)
+    discard_list = _card_list(table.get("discardCards")) if has_discard_cards else []
+    if has_discard_cards:
+        d_peach = d_dodge = d_slash = d_null = d_aoe = d_ctrl = d_ind = d_draw2 = 0
+        for dc in discard_list:
+            lbl = str(dc.get("name", ""))
+            if lbl == "桃": d_peach += 1
+            elif lbl == "闪": d_dodge += 1
+            elif lbl in ("杀", "火杀", "雷杀"): d_slash += 1
+            elif lbl == "无懈可击": d_null += 1
+            elif lbl in ("南蛮入侵", "万箭齐发"): d_aoe += 1
+            elif lbl in ("顺手牵羊", "过河拆桥") or (is_kg and lbl == "知己知彼"): d_ctrl += 1
+            elif lbl in ("乐不思蜀", "兵粮寸断"): d_ind += 1
+            elif lbl == "无中生有" or (is_kg and lbl in ("以逸待劳", "远交近攻")): d_draw2 += 1
+        gf[0, 28] = _clamp01(d_peach / 8.0)
+        gf[0, 29] = _clamp01(d_dodge / 15.0)
+        gf[0, 30] = _clamp01(d_slash / 30.0)
+        gf[0, 31] = _clamp01(d_null / 4.0)
+        gf[0, 32] = _clamp01(d_aoe / 4.0)
+        gf[0, 33] = _clamp01(d_ctrl / 11.0)
+        gf[0, 34] = _clamp01(d_ind / 3.0)
+        gf[0, 35] = _clamp01(d_draw2 / (6.0 if is_kg else 4.0))
+
+    if v["globalDim"] >= 48:
+        ruleset_str = str(table.get("ruleset", "standard"))
+        total_cards_n = int(table.get("totalCards") or 0)
+        is_all_deck = (not is_kg) and (ruleset_str in ("all", "expansion") or total_cards_n >= 130)
+        exp_counts = (
+            [8, 14, 29, 3, 3, 4, 8, 5] if is_kg
+            else ([12, 24, 44, 7, 4, 5, 11, 4] if is_all_deck else [8, 15, 30, 4, 4, 3, 11, 4])
+        )
+        seen_k = [0] * 8
+        counted_cids: set[int] = set()
+
+        def _count_seen_name(cname: str, cid_val: Any = None) -> None:
+            if isinstance(cid_val, int):
+                if cid_val in counted_cids:
+                    return
+                counted_cids.add(cid_val)
+            if cname == "桃": seen_k[0] += 1
+            elif cname == "闪": seen_k[1] += 1
+            elif cname in ("杀", "火杀", "雷杀"): seen_k[2] += 1
+            elif cname in ("无懈可击", "无懈可击·国"): seen_k[3] += 1
+            elif cname in ("南蛮入侵", "万箭齐发"): seen_k[4] += 1
+            elif cname in ("乐不思蜀", "兵粮寸断"): seen_k[5] += 1
+            elif cname in ("顺手牵羊", "过河拆桥", "知己知彼"): seen_k[6] += 1
+            elif cname in ("无中生有", "以逸待劳", "远交近攻"): seen_k[7] += 1
+
+        if has_discard_cards:
+            for dc in discard_list:
+                _count_seen_name(str(dc.get("name", "")), dc.get("id"))
+        else:
+            seen_k = [d_peach, d_dodge, d_slash, d_null, d_aoe, d_ind, d_ctrl, d_draw2]
+        for tc in _card_list(table.get("tableCards")):
+            _count_seen_name(str(tc.get("name", "")), tc.get("id"))
+        for idx_p, p in enumerate(players):
+            for z in ("equip", "judge"):
+                for c in _card_list(p.get(z)):
+                    _count_seen_name(str(c.get("name", "")), c.get("id"))
+            if idx_p == seat or (is_comp and str(p.get("role") or "") == self_role_str):
+                for c in _card_list(p.get("hand")):
+                    _count_seen_name(str(c.get("name", "")), c.get("id"))
+        for k in range(8):
+            gf[0, 40 + k] = _clamp01((exp_counts[k] - seen_k[k]) / exp_counts[k])
+
+    if v["globalDim"] >= 56:
+        raw_opts_g = options_override if options_override is not None else (decision.get("options") or [])
+        gf[0, 48] = _clamp01(len(res_stack) / 4.0)
+        ctr_d = (res.get("counter") or {}).get("depth", 0) if (res and isinstance(res.get("counter"), dict)) else 0
+        gf[0, 49] = _clamp01(float(ctr_d) / 3.0)
+        gf[0, 50] = _clamp01(float((res.get("remaining") or 0) if res else 0) / 4.0)
+        gf[0, 51] = 1.0 if (prompt_type == 18 or "濒死" in prompt or "求桃" in prompt) else 0.0
+        gf[0, 52] = 1.0 if (prompt_type == 13 or "改判" in prompt or "鬼才" in prompt or "鬼道" in prompt) else 0.0
+        gf[0, 53] = 1.0 if (prompt_type == 7 or "无懈" in prompt or (res and res.get("counter") is not None)) else 0.0
+        gf[0, 54] = 1.0 if any(str(o.get("id", "")) == "done" or str(o.get("id", "")).startswith("add:") for o in raw_opts_g) else 0.0
+        gf[0, 55] = 1.0 if any(str(o.get("id", "")) in ("cancel", "pass") for o in raw_opts_g) else 0.0
+
+    # Build reveals-based public known hand card tracker
+    known_cnt = [0] * n
+    known_def_cnt = [0] * n
+    if n > 0:
+        non_hand_ids: set[int] = set()
+        for dc in discard_list:
+            if isinstance(dc.get("id"), int):
+                non_hand_ids.add(dc["id"])
+        for tc in _card_list(table.get("tableCards")):
+            if isinstance(tc.get("id"), int):
+                non_hand_ids.add(tc["id"])
+        for p in players:
+            for z in ("equip", "judge"):
+                for c in _card_list(p.get(z)):
+                    if isinstance(c.get("id"), int):
+                        non_hand_ids.add(c["id"])
+        by_seat: list[dict[int, str]] = [{} for _ in range(n)]
+        owner_map: dict[int, int] = {}
+        for rv in (table.get("reveals") or []):
+            if not isinstance(rv, dict):
+                continue
+            rs_i = rv.get("seat")
+            if not isinstance(rs_i, int) or not (0 <= rs_i < n):
+                continue
+            rstep = str(rv.get("step", ""))
+            for rc in _card_list(rv.get("cards")):
+                cid_r = rc.get("id")
+                if not isinstance(cid_r, int):
+                    continue
+                cname_r = str(rc.get("name", ""))
+                if rstep in ("pick", "show", "replace"):
+                    prev_s = owner_map.get(cid_r)
+                    if prev_s is not None and prev_s != rs_i:
+                        by_seat[prev_s].pop(cid_r, None)
+                    owner_map[cid_r] = rs_i
+                    by_seat[rs_i][cid_r] = cname_r
+                elif rstep in ("use", "respond", "discard", "judge"):
+                    by_seat[rs_i].pop(cid_r, None)
+                    prev_s = owner_map.pop(cid_r, None)
+                    if prev_s is not None:
+                        by_seat[prev_s].pop(cid_r, None)
+        for idx_p, p in enumerate(players):
+            hc_p = int(p.get("handCount", len(p.get("hand") or [])))
+            if (not p.get("alive")) or hc_p <= 0:
+                by_seat[idx_p].clear()
+                continue
+            for cid_k in list(by_seat[idx_p].keys()):
+                if cid_k in non_hand_ids:
+                    by_seat[idx_p].pop(cid_k, None)
+            def_c = sum(1 for cn in by_seat[idx_p].values() if cn in _PUBLIC_DEFENSE_NAMES)
+            known_cnt[idx_p] = min(hc_p, len(by_seat[idx_p]))
+            known_def_cnt[idx_p] = min(hc_p, def_c)
     # Compute seat distances & attack range
     my_range = 1
     for eq in _card_list(self_p.get("equip")):
@@ -524,10 +843,22 @@ def _encode_from_openai_payload(
         tp = players[to_abs]
         if any(card_meta_type.get(c.get("name", "")) == "+1马" for c in _card_list(tp.get("equip"))):
             d_val += 1
+        if (not tp.get("silenced")) and (
+            _has_skill(tp, "飞影") or str(tp.get("hero", "")) == "神曹操"
+        ):
+            d_val += 1
         if any(card_meta_type.get(c.get("name", "")) == "-1马" for c in _card_list(self_p.get("equip"))):
             d_val -= 1
-        if _has_skill(self_p, "马术"):
+        if (not self_p.get("silenced")) and (
+            _has_skill(self_p, "马术") or str(self_p.get("hero", "")) in ("马超", "庞德", "界马超")
+            or (str(self_kg.get("head", "")) in ("马超", "庞德") and self_kg.get("headShown"))
+            or (str(self_kg.get("deputy", "")) in ("马超", "庞德") and self_kg.get("deputyShown"))
+        ):
             d_val -= 1
+        if (not self_p.get("silenced")) and (_has_skill(self_p, "义从") or str(self_p.get("hero", "")) == "公孙瓒") and float(self_p.get("hp", 0)) > 2:
+            d_val -= 1
+        if (not tp.get("silenced")) and (_has_skill(tp, "义从") or str(tp.get("hero", "")) == "公孙瓒") and float(tp.get("hp", 0)) <= 2:
+            d_val += 1
         return max(1, d_val)
 
     # 2. Seat features [1, 8, 9|10] & [1, 8, 16|20]
@@ -597,6 +928,11 @@ def _encode_from_openai_payload(
             is_enemy = (rel != 0) and bool(pr) and (i_am_amb or pr.startswith("野心家") or (bool(my_eff_side) and pr != my_eff_side))
             sf[0, rel, 18] = 1.0 if is_ally else 0.0
             sf[0, rel, 19] = 1.0 if is_enemy else 0.0
+            if v["seatFloatDim"] >= 24:
+                sf[0, rel, 20] = _clamp01(known_cnt[abs_s] / 4.0)
+                sf[0, rel, 21] = _clamp01(known_def_cnt[abs_s] / 2.0)
+                sf[0, rel, 22] = 1.0 if _player_limited_used(p) else 0.0
+                sf[0, rel, 23] = 1.0 if (pk.get("headShown") and pk.get("deputyShown")) else 0.0
         elif is_comp and v["seatFloatDim"] >= 24:
             is_ally = bool(pr) and (pr == self_role_str)
             sf[0, rel, 16] = 1.0 if is_ally else 0.0
@@ -618,6 +954,30 @@ def _encode_from_openai_payload(
                 sf[0, rel, 21] = _clamp01(a_slash / 4.0)
                 sf[0, rel, 22] = _clamp01(a_dodge / 4.0)
                 sf[0, rel, 23] = _clamp01(a_save / 4.0)
+            if v["seatFloatDim"] >= 28:
+                sf[0, rel, 24] = _clamp01(known_cnt[abs_s] / 4.0)
+                sf[0, rel, 25] = _clamp01(known_def_cnt[abs_s] / 2.0)
+                sf[0, rel, 26] = 1.0 if _player_limited_used(p) else 0.0
+                sf[0, rel, 27] = 1.0 if _player_awakened(p) else 0.0
+
+    lord_align, rel_align = (
+        _compute_public_alignment(pub_events, players, seat)
+        if (not is_kg and not is_comp)
+        else ([0.0] * n, [0.0] * n)
+    )
+    if not is_kg and not is_comp and v["seatFloatDim"] >= 20:
+        for rel in range(min(n, max_seats)):
+            abs_s = (seat + rel) % n
+            ra = rel_align[abs_s]
+            sf[0, rel, 16] = _clamp01((lord_align[abs_s] + 1.0) * 0.5)
+            sf[0, rel, 17] = _clamp01((ra + 1.0) * 0.5)
+            sf[0, rel, 18] = 1.0 if ra >= 0.35 else 0.0
+            sf[0, rel, 19] = 1.0 if ra <= -0.35 else 0.0
+            if v["seatFloatDim"] >= 24:
+                sf[0, rel, 20] = _clamp01(known_cnt[abs_s] / 4.0)
+                sf[0, rel, 21] = _clamp01(known_def_cnt[abs_s] / 2.0)
+                sf[0, rel, 22] = 1.0 if _player_limited_used(players[abs_s]) else 0.0
+                sf[0, rel, 23] = 1.0 if _player_awakened(players[abs_s]) else 0.0
 
     # 3. Own hand [1, 16, 4]
     hi = np.zeros((1, max_hand, v["handIntDim"]), dtype=np.int64)
@@ -639,6 +999,11 @@ def _encode_from_openai_payload(
                     card_lookup[c["id"]] = c
         for z in ("equip", "judge"):
             for c in _card_list(p.get(z)):
+                if isinstance(c.get("id"), int):
+                    card_lookup[c["id"]] = c
+    for rv in (table.get("reveals") or []):
+        if isinstance(rv, dict):
+            for c in _card_list(rv.get("cards")):
                 if isinstance(c.get("id"), int):
                     card_lookup[c["id"]] = c
 
@@ -663,6 +1028,7 @@ def _encode_from_openai_payload(
     p_names = [str(p.get("name", "")) for p in players]
 
     valid_cnt = 0
+    prompt_skill_sym = _extract_prompt_skill_id(prompt, skill_to_id, lookup_sym)
     for k, o in enumerate(raw_opts):
         oid = option_ids[k]
         lbl = str(o.get("label", ""))
@@ -701,8 +1067,15 @@ def _encode_from_openai_payload(
                             break
 
         is_open_pool_hero = False
+        is_pair_syn = False
         if prefix == "kgHero":
-            sym_id = lookup_sym(oid[7:])
+            hero_n = oid[7:]
+            sym_id = lookup_sym(hero_n)
+            head_h = str(self_kg.get("head") or "")
+            if head_h:
+                pairs_set = set(maps.get("perfectPairs") or [])
+                a_p, b_p = (head_h, hero_n) if head_h < hero_n else (hero_n, head_h)
+                is_pair_syn = f"{a_p}|{b_p}" in pairs_set
         elif prefix == "hero":
             sym_id = lookup_sym(oid[5:])
         elif is_comp and prefix == "pick-general":
@@ -725,6 +1098,8 @@ def _encode_from_openai_payload(
         oi[0, k, 4] = rel_seat(target_abs)
         oi[0, k, 5] = sym_id
         oi[0, k, 6] = prompt_type
+        if v["optIntDim"] >= 8:
+            oi[0, k, 7] = prompt_skill_sym
 
         blocked = has_end and oid != "end" and oid in guard["blocked"]
         of[0, k, 0] = 0.0 if blocked else 1.0
@@ -749,12 +1124,17 @@ def _encode_from_openai_payload(
                     of[0, k, 5] = 1.0 if is_t_enemy else 0.0
                     of[0, k, 6] = 1.0 if tp.get("alive") and float(tp.get("hp", 0)) <= 1 else 0.0
                 else:
-                    of[0, k, 4] = 1.0 if _is_known_identity_ally(self_role_str, tr_role, target_abs == seat) else 0.0
-                    of[0, k, 5] = 1.0 if _is_known_identity_enemy(self_role_str, tr_role, target_abs == seat) else 0.0
+                    known_a = 1.0 if _is_known_identity_ally(self_role_str, tr_role, target_abs == seat) else 0.0
+                    known_e = 1.0 if _is_known_identity_enemy(self_role_str, tr_role, target_abs == seat) else 0.0
+                    tra = rel_align[target_abs]
+                    of[0, k, 4] = max(known_a, _clamp01(max(0.0, tra)))
+                    of[0, k, 5] = max(known_e, _clamp01(max(0.0, -tra)))
                     of[0, k, 6] = 1.0 if tp.get("alive") and float(tp.get("hp", 0)) <= 1 else 0.0
             if is_comp:
                 of[0, k, 7] = 1.0 if is_open_pool_hero else 0.0
-            elif not is_kg:
+            elif is_kg:
+                of[0, k, 7] = 1.0 if is_pair_syn else 0.0
+            else:
                 self_hp = float(self_p.get("hp", 0))
                 self_max = float(self_p.get("maxHp", 0))
                 of[0, k, 7] = 1.0 if (self_hp < self_max and c_obj and c_obj.get("name") == "桃") else 0.0
@@ -763,16 +1143,98 @@ def _encode_from_openai_payload(
         for k in range(len(raw_opts)):
             of[0, k, 0] = 1.0
 
+    # 6. Pairwise interaction matrix [1, 8, 8, pairFloatDim]
+    pf_dim = int(v.get("pairFloatDim", 0))
+    pf = np.zeros((1, max_seats, max_seats, pf_dim), dtype=np.float32) if pf_dim > 0 else None
+    if pf is not None and n > 0:
+        raw_c = np.zeros((max_seats, max_seats, 7), dtype=np.float32)
+        for ev in pub_events:
+            f_abs = ev.get("from")
+            t_abs = ev.get("to")
+            if not isinstance(f_abs, int) or not isinstance(t_abs, int) or f_abs == t_abs or not (0 <= f_abs < n and 0 <= t_abs < n):
+                continue
+            fr = (f_abs - seat + n) % n
+            tr = (t_abs - seat + n) % n
+            if fr >= max_seats or tr >= max_seats:
+                continue
+            et = str(ev.get("type") or "")
+            lb = str(ev.get("label") or "")
+            st_e = str(ev.get("stage") or "")
+            if et == "damage":
+                raw_c[fr, tr, 0] += float(max(1, int(ev.get("amount") or 1)))
+            elif et == "heal":
+                raw_c[fr, tr, 1] += float(max(1, int(ev.get("amount") or 1)))
+            elif et == "card" and lb in _PAIR_OFFENSIVE_CARDS:
+                if not st_e or st_e == "target":
+                    raw_c[fr, tr, 2] += 1.0
+            elif et == "card" and lb in _PAIR_CONTROL_CARDS:
+                if not st_e or st_e == "target":
+                    raw_c[fr, tr, 3] += 1.0
+            if (et == "card" and lb.startswith("无懈可击")) or st_e == "counter" or ev.get("result") == "countered":
+                raw_c[fr, tr, 4] += 1.0
+            if et == "skill":
+                if lb in _ALIGN_HELPFUL_SKILLS:
+                    raw_c[fr, tr, 5] += 1.0
+                else:
+                    raw_c[fr, tr, 6] += 1.0
+
+        scales_p = (5.0, 3.0, 5.0, 4.0, 3.0, 4.0, 4.0)
+        lord_abs = next((i for i, p in enumerate(players) if str(p.get("role") or "") == "主公"), -1)
+        vis_side_by_abs: list[str] = []
+        for idx_p, p in enumerate(players):
+            pr_p = str(p.get("role") or "")
+            if is_kg:
+                vis_side_by_abs.append(
+                    ("野心家" if pr_p.startswith("野心家") else pr_p)
+                    if pr_p
+                    else (my_priv_fac if idx_p == seat else "")
+                )
+            else:
+                vis_side_by_abs.append(pr_p)
+        for sr in range(min(n, max_seats)):
+            s_abs = (seat + sr) % n
+            s_side = vis_side_by_abs[s_abs]
+            for dr in range(min(n, max_seats)):
+                d_abs = (seat + dr) % n
+                d_side = vis_side_by_abs[d_abs]
+                for c_idx in range(min(7, pf_dim)):
+                    pf[0, sr, dr, c_idx] = _clamp01(float(raw_c[sr, dr, c_idx]) / scales_p[c_idx])
+                if pf_dim >= 10:
+                    if sr == dr:
+                        same_s, opp_s, foc = 1.0, 0.0, 0.0
+                    elif is_comp:
+                        same_s = 1.0 if (s_side and s_side == d_side) else 0.0
+                        opp_s = 1.0 if (s_side and d_side and s_side != d_side) else 0.0
+                        foc = 1.0 if _is_cmd(d_abs) else 0.0
+                    elif is_kg:
+                        s_amb = s_side == "野心家"
+                        d_amb = d_side == "野心家"
+                        same_s = 1.0 if (s_side and d_side and not s_amb and not d_amb and s_side == d_side) else 0.0
+                        opp_s = 1.0 if (s_amb or d_amb or (s_side and d_side and s_side != d_side)) else 0.0
+                        foc = 1.0 if d_amb else ((0.8 if amb_risk else 0.4) if not d_side else 0.0)
+                    else:
+                        prod = lord_align[s_abs] * lord_align[d_abs]
+                        same_s = 1.0 if prod >= 0.35 else 0.0
+                        opp_s = 1.0 if prod <= -0.35 else 0.0
+                        foc = _clamp01(max(0.0, -lord_align[s_abs])) if (d_abs == lord_abs and lord_abs >= 0) else 0.0
+                    pf[0, sr, dr, 7] = same_s
+                    pf[0, sr, dr, 8] = opp_s
+                    pf[0, sr, dr, 9] = foc
+
+    feed_dict: dict[str, np.ndarray] = {
+        "global_feats": gf,
+        "seat_ints": si,
+        "seat_floats": sf,
+        "hand_ints": hi,
+        "event_ints": ei,
+        "opt_ints": oi,
+        "opt_floats": of,
+    }
+    if pf is not None:
+        feed_dict["pair_floats"] = pf
+
     return {
-        "feed": {
-            "global_feats": gf,
-            "seat_ints": si,
-            "seat_floats": sf,
-            "hand_ints": hi,
-            "event_ints": ei,
-            "opt_ints": oi,
-            "opt_floats": of,
-        },
+        "feed": feed_dict,
         "optionIds": option_ids,
         "hasEnd": has_end,
         "guard": guard,
@@ -805,6 +1267,7 @@ class DecideRequest(BaseModel):
     eventInts: list[int]
     optInts: list[int]
     optFloats: list[float]
+    pairFloats: list[float] | None = None
     temperature: float = 0.0
 
 
@@ -888,7 +1351,7 @@ def _decide_from_table_and_decision(
             all_ids: list[str] = []
             all_logits: list[float] = []
             if len(encs) == 1:
-                logits, _ = sess.run(None, _fit_feed_to_session(encs[0]["feed"], sess))
+                logits = sess.run(None, _fit_feed_to_session(encs[0]["feed"], sess))[0]
                 c_ids = encs[0]["optionIds"]
                 all_ids.extend(c_ids)
                 all_logits.extend(logits[0, : len(c_ids)].astype(np.float64).tolist())
@@ -899,14 +1362,14 @@ def _decide_from_table_and_decision(
                         k: np.concatenate([f[k] for f in fitted_list], axis=0)
                         for k in fitted_list[0]
                     }
-                    logits, _ = sess.run(None, batched_feed)
+                    logits = sess.run(None, batched_feed)[0]
                     for ci, e in enumerate(encs):
                         c_ids = e["optionIds"]
                         all_ids.extend(c_ids)
                         all_logits.extend(logits[ci, : len(c_ids)].astype(np.float64).tolist())
                 except Exception:
                     for e in encs:
-                        logits, _ = sess.run(None, _fit_feed_to_session(e["feed"], sess))
+                        logits = sess.run(None, _fit_feed_to_session(e["feed"], sess))[0]
                         c_ids = e["optionIds"]
                         all_ids.extend(c_ids)
                         all_logits.extend(logits[0, : len(c_ids)].astype(np.float64).tolist())
@@ -937,7 +1400,7 @@ def _decide_from_table_and_decision(
                 idx = 0
                 old_logp = 0.0
             else:
-                logits, _ = sess.run(None, fitted_feed)
+                logits = sess.run(None, fitted_feed)[0]
                 valid_logits = logits[0, : len(option_ids)].astype(np.float64)
                 idx = int(np.argmax(valid_logits))
                 choice = option_ids[idx]
@@ -1006,7 +1469,12 @@ async def decide(request: Request) -> dict[str, Any]:
         "opt_ints": np.asarray(req.optInts, dtype=np.int64).reshape(1, v["maxOptions"], v["optIntDim"]),
         "opt_floats": np.asarray(req.optFloats, dtype=np.float32).reshape(1, v["maxOptions"], v["optFloatDim"]),
     }
-    logits, role_probs = sess.run(None, feed)
+    if req.pairFloats is not None and v.get("pairFloatDim"):
+        feed["pair_floats"] = np.asarray(req.pairFloats, dtype=np.float32).reshape(
+            1, v["maxSeats"], v["maxSeats"], v["pairFloatDim"]
+        )
+    outs = sess.run(None, _fit_feed_to_session(feed, sess))
+    logits, role_probs = outs[0], outs[1]
     n_opts = len(req.optionIds)
     valid_logits = logits[0, :n_opts].astype(np.float64)
     shifted = valid_logits - np.max(valid_logits)

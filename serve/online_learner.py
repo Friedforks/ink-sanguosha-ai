@@ -30,10 +30,11 @@ class LiveTransition:
     global_feats: np.ndarray   # [G]
     seat_ints: np.ndarray      # [8, Si]
     seat_floats: np.ndarray    # [8, Sf]
-    hand_ints: np.ndarray      # [16, 4]
+    hand_ints: np.ndarray      # [20, 4]
     event_ints: np.ndarray     # [48, 6]
-    opt_ints: np.ndarray       # [32, 7]
-    opt_floats: np.ndarray     # [32, 4]
+    opt_ints: np.ndarray       # [48, 8]
+    opt_floats: np.ndarray     # [48, 8]
+    pair_floats: np.ndarray | None  # [8, 8, P]
     action_idx: int
     old_logp: float
     reward: float = 0.0
@@ -155,14 +156,16 @@ class LiveOnlineLearner:
     def __init__(
         self,
         on_swap: Callable[[str, ort.InferenceSession], None],
-        min_new_steps: int = 32,
+        min_new_steps: int = 64,
+        min_episodes: int = 4,
         idle_flush_sec: float = 45.0,
-        lr: float = 1.5e-5,
-        kl_coef: float = 0.30,
-        max_kl_gate: float = 0.12,
+        lr: float = 1.0e-5,
+        kl_coef: float = 0.45,
+        max_kl_gate: float = 0.015,
     ):
         self.on_swap = on_swap
         self.min_new_steps = int(os.environ.get("INK_ONLINE_MIN_STEPS", str(min_new_steps)))
+        self.min_episodes = int(os.environ.get("INK_ONLINE_MIN_EPISODES", str(min_episodes)))
         self.idle_flush_sec = idle_flush_sec
         self.lr = lr
         self.kl_coef = kl_coef
@@ -181,50 +184,50 @@ class LiveOnlineLearner:
         self.routes: dict[str, RouteOnlineState] = {
             "standard": RouteOnlineState(
                 route_key="standard",
-                base_ckpt=_pick_base("v3_standard/ppo_best.pt", "v2/ppo_best.pt"),
-                online_ckpt=ckpt_root / "v3_standard" / "online_latest.pt",
+                base_ckpt=_pick_base("v4_standard/ppo_best.pt", "v3_standard/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v4_standard" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy_standard.onnx",
                 vocab_path=ckpt_root / "vocab.json",
             ),
             "identity": RouteOnlineState(
                 route_key="identity",
-                base_ckpt=_pick_base("v3_identity/ppo_best.pt", "v2/ppo_best.pt"),
-                online_ckpt=ckpt_root / "v3_identity" / "online_latest.pt",
+                base_ckpt=_pick_base("v4_identity/ppo_best.pt", "v3_identity/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v4_identity" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy.onnx",
                 vocab_path=ckpt_root / "vocab.json",
             ),
             "military8": RouteOnlineState(
                 route_key="military8",
-                base_ckpt=_pick_base("v3_military8/ppo_best.pt", "military8/ppo_best.pt"),
-                online_ckpt=ckpt_root / "v3_military8" / "online_latest.pt",
+                base_ckpt=_pick_base("v4_military8/ppo_best.pt", "v3_military8/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v4_military8" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy_military8.onnx",
                 vocab_path=ckpt_root / "vocab.json",
             ),
             "kingdoms": RouteOnlineState(
                 route_key="kingdoms",
-                base_ckpt=_pick_base("v3_kingdoms/ppo_best.pt", "kingdoms/ppo_best.pt"),
-                online_ckpt=ckpt_root / "v3_kingdoms" / "online_latest.pt",
+                base_ckpt=_pick_base("v4_kingdoms/ppo_best.pt", "v3_kingdoms/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v4_kingdoms" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy_kingdoms.onnx",
                 vocab_path=ckpt_root / "vocab_kingdoms.json",
             ),
             "duel1v1": RouteOnlineState(
                 route_key="duel1v1",
-                base_ckpt=ckpt_root / "v3_duel1v1" / "ppo_best.pt",
-                online_ckpt=ckpt_root / "v3_duel1v1" / "online_latest.pt",
+                base_ckpt=_pick_base("v4_duel1v1/ppo_best.pt", "v3_duel1v1/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v4_duel1v1" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy_duel1v1.onnx",
                 vocab_path=ckpt_root / "vocab_competitive.json",
             ),
             "team2v2": RouteOnlineState(
                 route_key="team2v2",
-                base_ckpt=ckpt_root / "v3_team2v2" / "ppo_best.pt",
-                online_ckpt=ckpt_root / "v3_team2v2" / "online_latest.pt",
+                base_ckpt=_pick_base("v4_team2v2/ppo_best.pt", "v3_team2v2/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v4_team2v2" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy_team2v2.onnx",
                 vocab_path=ckpt_root / "vocab_competitive.json",
             ),
             "team3v3": RouteOnlineState(
                 route_key="team3v3",
-                base_ckpt=ckpt_root / "v3_team3v3" / "ppo_best.pt",
-                online_ckpt=ckpt_root / "v3_team3v3" / "online_latest.pt",
+                base_ckpt=_pick_base("v4_team3v3/ppo_best.pt", "v3_team3v3/ppo_best.pt"),
+                online_ckpt=ckpt_root / "v4_team3v3" / "online_latest.pt",
                 onnx_path=ckpt_root / "ink_policy_team3v3.onnx",
                 vocab_path=ckpt_root / "vocab_competitive.json",
             ),
@@ -260,25 +263,17 @@ class LiveOnlineLearner:
         with self._lock:
             st = self.routes[route_key]
             cur_round = metrics["round"]
-            # Detect new match boundary (round reset or returned to draft after playing)
-            if st.last_round > 1 and (cur_round <= 1 or metrics["phase"] == "选将"):
-                self._finalize_episode_locked(st)
+            if st.last_round > 1 and (cur_round <= 1 or metrics["phase"] == "选将") and not metrics.get("winner"):
+                # Game restarted without final winner -> discard partial unfinished trajectory safely
+                st.active_trajs.clear()
+                st.last_snapshot.clear()
+                st.last_round = 0
 
-            # Apply immediate dense step reward to this seat's previous decision
-            prev_snap = st.last_snapshot.get(seat)
             traj = st.active_trajs.setdefault(seat, [])
-            if traj and prev_snap is not None:
-                prev_tr = traj[-1]
-                if not prev_tr.is_draft:
-                    d_my_hp = metrics["my_hp"] - prev_snap["my_hp"]
-                    d_enemy_hp = prev_snap["enemy_hp"] - metrics["enemy_hp"]
-                    d_ally_hp = prev_snap["ally_hp"] - metrics["ally_hp"]
-                    d_hand = metrics["my_hand"] - prev_snap["my_hand"]
-                    dense = 0.16 * d_enemy_hp - 0.16 * d_ally_hp + 0.08 * d_my_hp + 0.02 * d_hand
-                    if was_correction:
-                        dense -= 0.40
-                    prev_tr.reward += float(np.clip(dense, -0.5, 0.5))
+            if traj and was_correction and not traj[-1].is_draft:
+                traj[-1].reward -= 0.40
 
+            pf_arr = feed["pair_floats"][0].copy() if "pair_floats" in feed else None
             tr = LiveTransition(
                 global_feats=feed["global_feats"][0].copy(),
                 seat_ints=feed["seat_ints"][0].copy(),
@@ -287,6 +282,7 @@ class LiveOnlineLearner:
                 event_ints=feed["event_ints"][0].copy(),
                 opt_ints=feed["opt_ints"][0].copy(),
                 opt_floats=feed["opt_floats"][0].copy(),
+                pair_floats=pf_arr,
                 action_idx=int(action_idx),
                 old_logp=float(old_logp),
                 reward=0.0,
@@ -299,11 +295,11 @@ class LiveOnlineLearner:
             st.last_round = max(st.last_round, cur_round)
             st.total_recorded += 1
 
-            # Also stream completed chunks from long games so learning happens live mid-game too!
-            if len(traj) >= 24:
-                self._commit_prefix_locked(st, seat, keep_tail=4)
+            # Commit strictly when the match completes (`winner` present)
+            if metrics.get("winner"):
+                self._finalize_episode_locked(st)
 
-            if st.pending_new >= self.min_new_steps:
+            if st.pending_new >= self.min_new_steps and st.total_episodes >= self.min_episodes:
                 self._wake.set()
 
     def record_loop_penalty(self, route_key: str, seat: int, penalty: float = -0.30) -> None:
@@ -337,11 +333,12 @@ class LiveOnlineLearner:
             if not traj:
                 continue
             snap = st.last_snapshot.get(seat) or {}
-            # Estimate terminal reward from final board state
-            term = 0.0
             winner = snap.get("winner")
+            if not winner:
+                continue
+            term = 0.0
             role = str(snap.get("role") or "")
-            if winner and winner != "和局":
+            if winner != "和局":
                 if st.route_key == "kingdoms":
                     term = 1.0 if role == winner else -1.0
                 elif st.route_key in ("duel1v1", "team2v2", "team3v3"):
@@ -354,15 +351,10 @@ class LiveOnlineLearner:
                         term = 1.0 if winner == "反贼" else -1.0
                     elif role == "内奸":
                         term = 1.5 if winner == "内奸" else -1.0
-            else:
-                if not snap.get("my_alive", True):
-                    term = -0.6
-                elif snap.get("enemy_hp", 1) <= 1 and snap.get("my_hp", 0) >= 2:
-                    term = 0.6
             traj[-1].reward += term
             g = 0.0
             for tr in reversed(traj):
-                g = tr.reward + 0.96 * g
+                g = tr.reward + 0.99 * g
                 tr.ret = g
             for tr in traj:
                 if not tr.is_draft:
@@ -414,7 +406,7 @@ class LiveOnlineLearner:
                 for k, st in self.routes.items():
                     if st.active_trajs and st.last_seen_ts > 0 and (now - st.last_seen_ts) >= self.idle_flush_sec:
                         self._finalize_episode_locked(st)
-                    if st.pending_new >= self.min_new_steps:
+                    if st.pending_new >= self.min_new_steps and st.total_episodes >= self.min_episodes:
                         due_routes.append(k)
             for k in due_routes:
                 self._run_update(k)
@@ -492,6 +484,11 @@ class LiveOnlineLearner:
             ei = torch.from_numpy(np.stack([t.event_ints for t in batch])).long().to(device)
             oi = torch.from_numpy(np.stack([t.opt_ints for t in batch])).long().to(device)
             of = torch.from_numpy(np.stack([t.opt_floats for t in batch])).to(device)
+            pf_t = (
+                torch.from_numpy(np.stack([t.pair_floats for t in batch])).to(device)
+                if all(t.pair_floats is not None for t in batch)
+                else None
+            )
             acts = torch.tensor([t.action_idx for t in batch], dtype=torch.long, device=device)
             old_lp = torch.tensor([t.old_logp for t in batch], dtype=torch.float32, device=device)
             rets = torch.tensor([t.ret for t in batch], dtype=torch.float32, device=device)
@@ -501,7 +498,7 @@ class LiveOnlineLearner:
             adv = (adv / (adv.std() + 1e-6)).clamp(-2.5, 2.5)
 
             with torch.no_grad():
-                ref_logits, _, _, _ = st.ref_net.encode_actor(gf, si, sf, hi, ei, oi, of)
+                ref_logits, _, _, _, _ = st.ref_net.encode_actor(gf, si, sf, hi, ei, oi, of, pair_floats=pf_t)
                 ref_log_probs = F.log_softmax(ref_logits, dim=-1)
                 ref_probs = ref_log_probs.exp()
 
@@ -512,7 +509,7 @@ class LiveOnlineLearner:
             last_kl = 0.0
 
             for _ in range(2):
-                logits, _, _, _ = st.net.encode_actor(gf, si, sf, hi, ei, oi, of)
+                logits, _, _, _, _ = st.net.encode_actor(gf, si, sf, hi, ei, oi, of, pair_floats=pf_t)
                 log_probs = F.log_softmax(logits, dim=-1)
                 new_lp = log_probs.gather(1, acts.unsqueeze(1)).squeeze(1)
                 ratio = (new_lp - old_lp).clamp(-4.0, 4.0).exp()
@@ -545,6 +542,7 @@ class LiveOnlineLearner:
             cpu_net = copy.deepcopy(st.net).cpu().eval()
             wrapper = ActorOnnxWrapper(cpu_net).eval()
             v = cpu_net.vocab
+            pf_dim = int(v.get("pairFloatDim", 10))
             dummy = (
                 torch.zeros(1, v["globalDim"]),
                 torch.zeros(1, v["maxSeats"], v["seatIntDim"], dtype=torch.long),
@@ -553,35 +551,26 @@ class LiveOnlineLearner:
                 torch.zeros(1, v["maxEvents"], v["eventIntDim"], dtype=torch.long),
                 torch.zeros(1, v["maxOptions"], v["optIntDim"], dtype=torch.long),
                 torch.ones(1, v["maxOptions"], v["optFloatDim"]),
+                torch.zeros(1, v["maxSeats"], v["maxSeats"], pf_dim),
             )
             tmp_onnx = st.onnx_path.with_suffix(".online.tmp.onnx")
+            input_names = [
+                "global_feats", "seat_ints", "seat_floats", "hand_ints",
+                "event_ints", "opt_ints", "opt_floats", "pair_floats",
+            ]
+            output_names = ["logits", "role_probs", "v_pub"]
             torch.onnx.export(
                 wrapper,
                 dummy,
                 str(tmp_onnx),
-                input_names=["global_feats", "seat_ints", "seat_floats", "hand_ints", "event_ints", "opt_ints", "opt_floats"],
-                output_names=["logits", "role_probs"],
-                dynamic_axes={
-                    name: {0: "batch"}
-                    for name in [
-                        "global_feats", "seat_ints", "seat_floats", "hand_ints",
-                        "event_ints", "opt_ints", "opt_floats", "logits", "role_probs",
-                    ]
-                },
+                input_names=input_names,
+                output_names=output_names,
+                dynamic_axes={name: {0: "batch"} for name in (input_names + output_names)},
                 opset_version=17,
                 dynamo=False,
             )
             new_sess = make_optimized_ort_session(tmp_onnx)
-            # Sanity check ONNX output is finite
-            test_out, _ = new_sess.run(None, {
-                "global_feats": dummy[0].numpy(),
-                "seat_ints": dummy[1].numpy(),
-                "seat_floats": dummy[2].numpy(),
-                "hand_ints": dummy[3].numpy(),
-                "event_ints": dummy[4].numpy(),
-                "opt_ints": dummy[5].numpy(),
-                "opt_floats": dummy[6].numpy(),
-            })
+            test_out = new_sess.run(None, {k: t.numpy() for k, t in zip(input_names, dummy)})[0]
             if not np.all(np.isfinite(test_out)):
                 raise RuntimeError("non-finite ONNX logits")
 

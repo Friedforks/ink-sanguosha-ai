@@ -1,0 +1,42 @@
+{
+  "kingdoms": {
+    "mode": "kingdoms",
+    "status": "ok",
+    "players": 6,
+    "ruleset": "standard",
+    "onnx": "ink_policy_kingdoms.onnx",
+    "promoted": false,
+    "promotion_note": "SMOKE_ONLY",
+    "v3_vs_heuristic": 0.38,
+    "vs_heuristic": 0.33,
+    "vs_random": 0.73,
+    "v4_vs_v3": 0.27,
+    "hidden_role_acc": 0.2539,
+    "by_role_vs_heur": {
+      "魏": "7/24 (29.2%)",
+      "蜀": "2/18 (11.1%)",
+      "吴": "12/25 (48.0%)",
+      "群": "12/31 (38.7%)",
+      "野心家": "0/2 (0.0%)"
+    },
+    "by_role_v4_vs_v3": {
+      "魏": "4/21 (19.0%)",
+      "蜀": "12/31 (38.7%)",
+      "吴": "2/22 (9.1%)",
+      "群": "9/26 (34.6%)"
+    },
+    "draw_rate": 0.0,
+    "avg_rounds": 7.83,
+    "updates": 40,
+    "total_episodes": 4576,
+    "elapsed_min": 6.97,
+    "onnx_mb": 9.18,
+    "max_diff": 2.384185791015625e-07,
+    "rel_diff": 6.205030592041825e-08,
+    "prob_diff": 0.0,
+    "v_diff": 2.9802322387695312e-08,
+    "cpu_b1_ms": 1.02,
+    "cpu_b5_ms": 3.43,
+    "log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\v4_smoke_kingdoms\\kingdoms_v4.onnx (9.18 MB) | max_diff=2.38e-07 rel=6.21e-08 prob=0.00e+00 v=2.98e-08 | CPU b=1: 1.02ms | b=5(139-draft): 3.43ms"
+  }
+}

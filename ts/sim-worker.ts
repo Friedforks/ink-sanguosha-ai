@@ -21,6 +21,7 @@ interface EnvSlot {
   id: number;
   game: Game;
   policies: SeatPolicy[];
+  dealSeed: number;
   balancedDraft: boolean;
   steps: number;
   maxSteps: number;
@@ -45,6 +46,7 @@ interface Config {
   seatPolicies: SeatPolicy[];
   randomizePolicies: boolean;
   balancedHeroRatio: number;
+  pairedDeals: boolean;
 }
 
 let cfg: Config = {
@@ -57,13 +59,20 @@ let cfg: Config = {
   seatPolicies: ['rl', 'rl', 'rl', 'rl', 'rl'],
   randomizePolicies: false,
   balancedHeroRatio: 0,
+  pairedDeals: false,
 };
 
 let seedCounter = 1;
 let epCounter = 0;
 const envs: EnvSlot[] = [];
+const partnerQueue = new Map<number, Array<{ seed: number; rs: Ruleset; policies: SeatPolicy[]; balancedDraft: boolean }>>();
 let batchBufs: BinaryBatchBuffers = allocBatchBuffers(1, 'identity');
 let heroBalancer: HeroBalancer | null = null;
+
+const SACRIFICE_HEROES = new Set([
+  '郭嘉', '界郭嘉', '曹操', '界曹操', '黄盖', '界黄盖', '荀彧',
+  '司马懿', '界司马懿', '夏侯惇', '界夏侯惇', '曹冲', '神曹操',
+]);
 
 function nextSeed(): number {
   seedCounter = (Math.imul(seedCounter, 1664525) + 1013904223) >>> 0;
@@ -83,8 +92,13 @@ function makePolicies(episodeIdx: number): SeatPolicy[] {
   while (p.length < cfg.numPlayers) p.push('rl');
   p.length = cfg.numPlayers;
   if (cfg.randomizePolicies) {
-    if (cfg.mode === 'team2v2' || cfg.mode === 'team3v3') {
-      // Flip sides cleanly between warm & cold so team composition stays intact
+    if (cfg.mode === 'team2v2') {
+      // Roles are [0:暖, 1:冷, 2:冷, 3:暖]; reverse() was a palindrome no-op! Swap pairs (0,1) & (2,3).
+      if (episodeIdx % 2 === 1 && p.length >= 4) {
+        return [p[1], p[0], p[3], p[2]];
+      }
+    } else if (cfg.mode === 'team3v3') {
+      // Roles are [0:冷, 1:冷, 2:冷, 3:暖, 4:暖, 5:暖]; reverse() swaps Cold <-> Warm cleanly.
       if (episodeIdx % 2 === 1) {
         p.reverse();
       }
@@ -122,17 +136,59 @@ function getReserves(g: Game): number[] {
   return g.players.map(() => 0);
 }
 
+function rotatePoliciesForPartner(p: SeatPolicy[]): SeatPolicy[] {
+  if (cfg.mode === 'team2v2' && p.length >= 4) {
+    return [p[1], p[0], p[3], p[2]];
+  }
+  if (cfg.mode === 'team3v3') {
+    return [...p].reverse();
+  }
+  if (p.length <= 1) return [...p];
+  const shift = Math.max(1, Math.floor(p.length / 2));
+  return p.map((_, idx) => p[(idx + shift) % p.length]);
+}
+
 function createSlot(id: number): EnvSlot {
   const ep = epCounter++;
-  const rs: Ruleset = cfg.ruleset === 'mixed' ? (ep % 2 === 0 ? 'all' : 'standard') : cfg.ruleset;
-  const balancedDraft = cfg.balancedHeroRatio > 0 && (ep % 10) < Math.round(cfg.balancedHeroRatio * 10);
+  const queued = cfg.pairedDeals ? partnerQueue.get(id)?.shift() : undefined;
+  let rs: Ruleset;
+  let balancedDraft: boolean;
+  let dealSeed: number;
+  let policies: SeatPolicy[];
+  if (queued) {
+    rs = queued.rs;
+    balancedDraft = queued.balancedDraft;
+    dealSeed = queued.seed;
+    policies = queued.policies;
+  } else {
+    rs = cfg.ruleset === 'mixed' ? (ep % 2 === 0 ? 'all' : 'standard') : cfg.ruleset;
+    balancedDraft = cfg.balancedHeroRatio > 0 && (ep % 10) < Math.round(cfg.balancedHeroRatio * 10);
+    dealSeed = nextSeed();
+    policies = makePolicies(ep);
+    if (cfg.pairedDeals) {
+      const partnerId = id ^ 1;
+      if (partnerId !== id) {
+        const list = partnerQueue.get(partnerId) ?? [];
+        if (list.length < 4) {
+          list.push({
+            rs,
+            balancedDraft,
+            seed: dealSeed,
+            policies: rotatePoliciesForPartner(policies),
+          });
+          partnerQueue.set(partnerId, list);
+        }
+      }
+    }
+  }
   const draftMode = balancedDraft && cfg.mode !== 'kingdoms' && !isCompetitiveMode(cfg.mode) ? 'free' : 'random';
-  const g = createGame(makeNames(cfg.numPlayers), nextSeed(), rs, draftMode, cfg.mode);
+  const g = createGame(makeNames(cfg.numPlayers), dealSeed, rs, draftMode, cfg.mode);
   const maxSteps = cfg.numPlayers >= 7 || cfg.mode === 'kingdoms' ? 2800 : cfg.mode === 'team3v3' ? 1800 : 1400;
   return {
     id,
     game: g,
-    policies: makePolicies(ep),
+    policies,
+    dealSeed,
     balancedDraft,
     steps: 0,
     maxSteps,
@@ -149,12 +205,17 @@ function createSlot(id: number): EnvSlot {
 }
 
 function applyShaping(slot: EnvSlot, actorSeat: number) {
-  if (slot.shapingWeight <= 0) return;
   const g = slot.game;
   const isKg = g.mode === 'kingdoms';
   const is3v3 = g.mode === 'team3v3';
   const isDuel = g.mode === 'duel1v1';
   const actorRole = g.players[actorSeat].role;
+
+  if (slot.shapingWeight <= 0) {
+    for (let i = 0; i < g.players.length; i++) slot.prevHp[i] = g.players[i].hp;
+    if (isDuel && g.competition) slot.prevReserves = getReserves(g);
+    return;
+  }
 
   if (isDuel && g.competition) {
     const curRes = getReserves(g);
@@ -167,14 +228,24 @@ function applyShaping(slot: EnvSlot, actorSeat: number) {
     }
   }
 
+  // Renegades (内奸) manage table balance rather than raw HP delta, so exempt them from naive HP shaping
+  if (!isKg && !isCompetitiveMode(g.mode) && actorRole === '内奸') {
+    for (let i = 0; i < g.players.length; i++) slot.prevHp[i] = g.players[i].hp;
+    return;
+  }
+
   for (let i = 0; i < g.players.length; i++) {
     const diff = g.players[i].hp - slot.prevHp[i];
     slot.prevHp[i] = g.players[i].hp;
     if (diff === 0 || i === actorSeat) continue;
+    // Exempt 卖血 heroes from raw HP-drop shaping distortion
+    if (diff < 0 && (SACRIFICE_HEROES.has(g.players[i].hero) || SACRIFICE_HEROES.has(g.players[actorSeat].hero))) {
+      continue;
+    }
     const same = isSameTeam(g, actorSeat, i);
-    const cmdMult = is3v3 && (i === 1 || i === 4) ? 2.8 : 1.0;
+    const cmdMult = is3v3 && (i === 1 || i === 4) ? 2.5 : 1.0;
     if (diff < 0) {
-      const allyPen = isKg ? -0.12 : (actorRole === '忠臣' && g.players[i].role === '主公' ? -0.14 : -0.07) * cmdMult;
+      const allyPen = isKg ? -0.10 : (actorRole === '忠臣' && g.players[i].role === '主公' ? -0.14 : -0.07) * cmdMult;
       const enemyBonus = (!isKg && actorRole === '忠臣' && g.players[i].role === '反贼' ? 0.045 : 0.03) * cmdMult;
       slot.pendingReward[actorSeat] += slot.shapingWeight * (same ? allyPen : enemyBonus) * -diff;
     } else {
@@ -186,6 +257,7 @@ function applyShaping(slot: EnvSlot, actorSeat: number) {
 
 interface CompletedEpisode {
   envId: number;
+  dealSeed: number;
   winner: string | null;
   rounds: number;
   steps: number;
@@ -201,6 +273,7 @@ function advanceUntilRL(slot: EnvSlot, envIdx: number, completed: CompletedEpiso
       const winner = g.winner ?? '和局';
       completed.push({
         envId: slot.id,
+        dealSeed: slot.dealSeed,
         winner,
         rounds: g.round,
         steps: slot.steps,
@@ -223,6 +296,7 @@ function advanceUntilRL(slot: EnvSlot, envIdx: number, completed: CompletedEpiso
       const fresh = createSlot(slot.id);
       slot.game = fresh.game;
       slot.policies = fresh.policies;
+      slot.dealSeed = fresh.dealSeed;
       slot.balancedDraft = fresh.balancedDraft;
       slot.steps = 0;
       slot.prevHp = fresh.prevHp;
@@ -306,6 +380,7 @@ function writeFramedResponse(meta: unknown, includeBinary: boolean): void {
     viewBytes(batchBufs.eventInts),
     viewBytes(batchBufs.optInts),
     viewBytes(batchBufs.optFloats),
+    viewBytes(batchBufs.pairFloats),
     viewBytes(batchBufs.trueRoles),
     viewBytes(batchBufs.omniSeatFloats),
     viewBytes(batchBufs.seats),
@@ -378,10 +453,12 @@ function handleFrame(cmd: number, payload: Buffer): void {
       seatPolicies: msg.seatPolicies ?? Array(msg.numPlayers ?? 5).fill('rl'),
       randomizePolicies: msg.randomizePolicies ?? false,
       balancedHeroRatio: Number(msg.balancedHeroRatio ?? 0),
+      pairedDeals: Boolean(msg.pairedDeals ?? false),
     };
     seedCounter = cfg.seedBase >>> 0 || 1;
     epCounter = 0;
     envs.length = 0;
+    partnerQueue.clear();
     heroBalancer = cfg.balancedHeroRatio > 0 ? new HeroBalancer(mode, cfg.ruleset) : null;
     batchBufs = allocBatchBuffers(cfg.numEnvs, mode);
     const completed: CompletedEpisode[] = [];

@@ -1,20 +1,22 @@
 import { cardMeta, heroes } from '../../ink-sanguosha/game/catalog';
-import { kingdomHeroes } from '../../ink-sanguosha/game/kingdoms-catalog';
+import { kingdomHeroes, isPerfectPair } from '../../ink-sanguosha/game/kingdoms-catalog';
 
 export const MAX_SEATS = 8;
-export const MAX_HAND = 16;
+export const MAX_HAND = 20;
 export const MAX_EVENTS = 48;
-export const MAX_OPTIONS = 32;
+export const MAX_OPTIONS = 48;
 
-export const GLOBAL_DIM = 40;
+export const GLOBAL_DIM = 56;
 export const SEAT_INT_DIM = 9;
-export const SEAT_FLOAT_DIM = 16;
-export const COMP_SEAT_FLOAT_DIM = 24;
+export const SEAT_FLOAT_DIM = 24;
+export const COMP_SEAT_FLOAT_DIM = 28;
 export const HAND_INT_DIM = 4;
 export const EVENT_INT_DIM = 6;
-export const OPT_INT_DIM = 7;
+export const OPT_INT_DIM = 8;
 export const OPT_FLOAT_DIM = 8;
 export const OMNI_SEAT_FLOAT_DIM = 12;
+export const PAIR_FLOAT_DIM = 10;
+export const HERO_ATTR_DIM = 20;
 
 export function isCompetitiveMode(mode?: string): boolean {
   return mode === 'duel1v1' || mode === 'team2v2' || mode === 'team3v3';
@@ -114,10 +116,77 @@ export const PROMPT_TYPES = [
   'choose_faction',
   'duel',
   'dying',
+  'redirect_target',
+  'discard_multi',
+  'limited_awaken',
+  'pin_dian',
+  'recast_or_chain',
 ] as const;
+
+export const KEY_DECK_CARD_KEYS = ['桃', '闪', '杀', '无懈可击', 'AOE', '延时', '拆顺', '过牌'] as const;
+
+export function buildHeroAttrVector(
+  hp: number,
+  skills: ReadonlyArray<{ name: string; description: string }>,
+  isKg = false,
+): number[] {
+  const txt = skills.map((s) => `${s.name}:${s.description}`).join('\n');
+  const vec = new Array<number>(HERO_ATTR_DIM).fill(0);
+  // 0: draw / card advantage
+  if (/摸[一两三四五六七八九十\dXx]+张|多摸|补至/.test(txt)) vec[0] = 1;
+  // 1: 卖血 (triggered by taking damage)
+  if (/受到.*伤害[后时]|每受到[一\d]+点伤害/.test(txt)) vec[1] = 1;
+  // 2: 强命 / 必中 / 无双 / 忽略防具
+  if (/不能.*闪|不可被.*闪|需.*两张闪|忽略.*防具|不能响应/.test(txt)) vec[2] = 1;
+  // 3: 改判 / 判定
+  if (/判定牌.*替换|改判|连续判定|判定/.test(txt)) vec[3] = 1;
+  // 4: 多目标 / 攻击范围 / 距离
+  if (/距离|攻击范围|额外.*目标|至多[两三四]名/.test(txt)) vec[4] = 1;
+  // 5: 牌面转化
+  if (/当.*使用|当.*打出|视为.*使用|视为.*打出/.test(txt)) vec[5] = 1;
+  // 6: 回复体力 / 救人
+  if (/回复[一两三\d]+点体力|濒死/.test(txt)) vec[6] = 1;
+  // 7: 拆迁 / 拿牌 / 弃置他人牌
+  if (/获得.*牌|弃置.*角色.*牌|交换.*手牌/.test(txt)) vec[7] = 1;
+  // 8: 防御 / 减伤 / 无效 / 免伤
+  if (/防止.*伤害|伤害减|对你无效|取消自己|减少[一\d]点/.test(txt)) vec[8] = 1;
+  // 9: 限定技
+  if (/限定技/.test(txt)) vec[9] = 1;
+  // 10: 觉醒技
+  if (/觉醒技/.test(txt)) vec[10] = 1;
+  // 11: 锁定技
+  if (/锁定技/.test(txt)) vec[11] = 1;
+  // 12: 主公技 / 君主协作
+  if (/主公技|其他.*势力角色/.test(txt)) vec[12] = 1;
+  // 13: 连击 / 无限杀 / 额外出杀 / 额外回合
+  if (/没有次数限制|多使用.*杀|额外回合|再对/.test(txt)) vec[13] = 1;
+  // 14: 翻面 / 控制 / 跳过阶段
+  if (/翻面|跳过|乐不思蜀|兵粮寸断/.test(txt)) vec[14] = 1;
+  // 15: 拼点 / 猜花色
+  if (/拼点|猜一种花色|展示.*手牌/.test(txt)) vec[15] = 1;
+  // 16: 属性伤害 / 铁索 / 闪电 / 火攻
+  if (/火焰伤害|雷电伤害|铁索连环|火攻|闪电/.test(txt)) vec[16] = 1;
+  // 17: 配合 / 给牌 / 团队辅助
+  if (/交给.*角色|令.*角色摸|令另一名/.test(txt)) vec[17] = 1;
+  // 18: 体力上限归一化
+  vec[18] = Math.max(0, Math.min(1, hp / (isKg ? 3 : 5)));
+  // 19: 主动出牌阶段收益技 (出牌阶段限一次等)
+  if (/出牌阶段/.test(txt)) vec[19] = 1;
+  return vec;
+}
+
+const stdHeroByName = new Map(heroes.map((h) => [h.name, h]));
+const kgHeroByName = new Map(kingdomHeroes.map((h) => [h.name, h]));
 
 // Deterministic tables built from ink-sanguosha catalog
 const heroNames = Array.from(new Set(heroes.map((h) => h.name))).sort();
+const stdHeroAttrTable: number[][] = [
+  new Array<number>(HERO_ATTR_DIM).fill(0),
+  ...heroNames.map((n) => {
+    const h = stdHeroByName.get(n);
+    return h ? buildHeroAttrVector(h.hp, h.skills, false) : new Array<number>(HERO_ATTR_DIM).fill(0);
+  }),
+];
 const cardNames = Array.from(new Set(Object.keys(cardMeta))).sort();
 const skillNames = Array.from(
   new Set(heroes.flatMap((h) => h.skills.map((s) => s.name))),
@@ -154,6 +223,38 @@ export const eventTypeToId = new Map<string, number>(EVENT_TYPES.map((t, i) => [
 export const eventStageToId = new Map<string, number>(EVENT_STAGES.map((s, i) => [s, i]));
 export const prefixToId = new Map<string, number>(ACTION_PREFIXES.map((p, i) => [p, i]));
 
+const skillNamesByLen = [...skillNames].sort((a, b) => b.length - a.length);
+
+export function extractPromptSkillId(prompt: string, isKg = false): number {
+  if (!prompt) return 0;
+  if (isKg) {
+    const head = prompt.split(/[ ·：:（(]/)[0];
+    if (kgSkillToId.has(head)) return lookupKgSymbolId(head);
+    const m = /发动([^\s，,。：:·（(？?！!]{2,6})/.exec(prompt);
+    if (m) {
+      for (const s of kgSkillNamesByLen) {
+        if (m[1].includes(s)) return lookupKgSymbolId(s);
+      }
+    }
+    for (const s of kgSkillNamesByLen) {
+      if (s.length >= 2 && prompt.includes(s)) return lookupKgSymbolId(s);
+    }
+    return 0;
+  }
+  const head = prompt.split(/[ ·：:（(]/)[0];
+  if (skillToId.has(head)) return lookupSymbolId(head);
+  const m = /发动([^\s，,。：:·（(？?！!]{2,6})/.exec(prompt);
+  if (m) {
+    for (const s of skillNamesByLen) {
+      if (m[1].includes(s)) return lookupSymbolId(s);
+    }
+  }
+  for (const s of skillNamesByLen) {
+    if (s.length >= 2 && prompt.includes(s)) return lookupSymbolId(s);
+  }
+  return 0;
+}
+
 export function classifyPrompt(prompt: string): number {
   if (!prompt) return 0;
   if (
@@ -166,6 +267,11 @@ export function classifyPrompt(prompt: string): number {
   ) {
     return 1;
   }
+  if (prompt.includes('转移') || prompt.includes('流离')) return 19;
+  if (prompt.includes('多张') || prompt.includes('任意张') || prompt.includes('选择手牌') && prompt.includes('确定')) return 20;
+  if (prompt.includes('限定技') || prompt.includes('觉醒')) return 21;
+  if (prompt.includes('拼点')) return 22;
+  if (prompt.includes('重铸') || prompt.includes('铁索')) return 23;
   if (prompt.includes('出牌阶段')) return 2;
   if (prompt.includes('选择目标') || prompt.includes('指定') || prompt.includes('目标') || prompt.includes('行动权') || prompt.includes('先行动')) return 3;
   if (prompt.includes('闪')) return 4;
@@ -199,6 +305,9 @@ export const VOCAB_SPEC = {
   optIntDim: OPT_INT_DIM,
   optFloatDim: OPT_FLOAT_DIM,
   omniSeatFloatDim: OMNI_SEAT_FLOAT_DIM,
+  pairFloatDim: PAIR_FLOAT_DIM,
+  heroAttrDim: HERO_ATTR_DIM,
+  heroAttrTable: stdHeroAttrTable,
   numHeroes: heroNames.length + 1,
   numCards: cardNames.length + 1,
   numSymbols: SYMBOL_VOCAB_SIZE,
@@ -221,7 +330,7 @@ export const COMP_VOCAB_SPEC = {
 // Kingdoms (国战) dedicated vocabulary
 // =============================================================================
 export const KINGDOM_SEAT_INT_DIM = 10;    // adds slot 9 = deputyHeroId
-export const KINGDOM_SEAT_FLOAT_DIM = 20;  // adds headShown, deputyShown, isKnownAlly, isKnownEnemy
+export const KINGDOM_SEAT_FLOAT_DIM = 24;  // v3[0..19] + public hand/defense/ambition/bothShown[20..23]
 export const KINGDOM_FACTIONS = ['未知', '魏', '蜀', '吴', '群', '野心家'] as const;
 export const KINGDOM_TRUE_FACTIONS = ['魏', '蜀', '吴', '群'] as const;
 export const KINGDOM_ACTION_PREFIXES = [
@@ -237,9 +346,17 @@ export const KINGDOM_ACTION_PREFIXES = [
 ] as const;
 
 const kgHeroNames = Array.from(new Set(kingdomHeroes.map((h) => h.name))).sort();
+const kgHeroAttrTable: number[][] = [
+  new Array<number>(HERO_ATTR_DIM).fill(0),
+  ...kgHeroNames.map((n) => {
+    const h = kgHeroByName.get(n);
+    return h ? buildHeroAttrVector(h.hp, h.skills, true) : new Array<number>(HERO_ATTR_DIM).fill(0);
+  }),
+];
 const kgSkillNames = Array.from(
   new Set(kingdomHeroes.flatMap((h) => h.skills.map((s) => s.name))),
 ).sort();
+const kgSkillNamesByLen = [...kgSkillNames].sort((a, b) => b.length - a.length);
 
 export const kgHeroToId = new Map<string, number>(kgHeroNames.map((n, i) => [n, i + 1]));
 export const kgSkillToId = new Map<string, number>(kgSkillNames.map((n, i) => [n, i + 1]));
@@ -285,6 +402,9 @@ export const KINGDOM_VOCAB_SPEC = {
   optIntDim: OPT_INT_DIM,
   optFloatDim: OPT_FLOAT_DIM,
   omniSeatFloatDim: OMNI_SEAT_FLOAT_DIM,
+  pairFloatDim: PAIR_FLOAT_DIM,
+  heroAttrDim: HERO_ATTR_DIM,
+  heroAttrTable: kgHeroAttrTable,
   numHeroes: kgHeroNames.length + 1,
   numCards: cardNames.length + 1,
   numSymbols: KG_SYMBOL_VOCAB_SIZE,
@@ -335,6 +455,9 @@ export function buildVocabMaps(kind: 'standard' | 'kingdoms' | 'competitive') {
       cardMetaRange,
       heroOffset: KG_HERO_OFFSET,
       skillOffset: KG_SKILL_OFFSET,
+      perfectPairs: kgHeroNames.flatMap((a) =>
+        kgHeroNames.filter((b) => a < b && isPerfectPair(a, b)).map((b) => `${a}|${b}`),
+      ),
     };
   }
   return {

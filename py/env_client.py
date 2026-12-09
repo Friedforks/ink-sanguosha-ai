@@ -90,6 +90,7 @@ class VectorSimPool:
         seat_policies: list[str] | None = None,
         randomize_policies: bool = False,
         balanced_hero_ratio: float = 0.0,
+        paired_deals: bool = False,
     ):
         self.num_workers = num_workers
         self.envs_per_worker = envs_per_worker
@@ -110,6 +111,7 @@ class VectorSimPool:
                     "seatPolicies": seat_policies or ["rl"] * num_players,
                     "randomizePolicies": randomize_policies,
                     "balancedHeroRatio": balanced_hero_ratio,
+                    "pairedDeals": paired_deals,
                 }
             )
 
@@ -130,6 +132,7 @@ class VectorSimPool:
             "event_ints": np.empty((B, v["maxEvents"], v["eventIntDim"]), dtype=np.int64),
             "opt_ints": np.empty((B, v["maxOptions"], v["optIntDim"]), dtype=np.int64),
             "opt_floats": np.empty((B, v["maxOptions"], v["optFloatDim"]), dtype=np.float32),
+            "pair_floats": np.empty((B, v["maxSeats"], v["maxSeats"], v.get("pairFloatDim", 10)), dtype=np.float32),
             "true_roles": np.empty((B, v["maxSeats"]), dtype=np.int64),
             "omni_seat_floats": np.empty((B, v["maxSeats"], v["omniSeatFloatDim"]), dtype=np.float32),
             "seats": np.empty((B,), dtype=np.int64),
@@ -161,6 +164,7 @@ class VectorSimPool:
         mh, hi_d = v["maxHand"], v["handIntDim"]
         me, ei_d = v["maxEvents"], v["eventIntDim"]
         mo, oi_d, of_d = v["maxOptions"], v["optIntDim"], v["optFloatDim"]
+        pf_d = v.get("pairFloatDim", 10)
         om_d = v["omniSeatFloatDim"]
 
         # Ping-pong double buffer: never overwrite the previous step's `obs` arrays in place!
@@ -186,6 +190,7 @@ class VectorSimPool:
             dst["event_ints"][s0:s1] = take(m * me * ei_d, np.int16).reshape(m, me, ei_d)
             dst["opt_ints"][s0:s1] = take(m * mo * oi_d, np.int16).reshape(m, mo, oi_d)
             dst["opt_floats"][s0:s1] = take(m * mo * of_d, np.float32).reshape(m, mo, of_d)
+            dst["pair_floats"][s0:s1] = take(m * ms * ms * pf_d, np.float32).reshape(m, ms, ms, pf_d)
             dst["true_roles"][s0:s1] = take(m * ms, np.int8).reshape(m, ms)
             dst["omni_seat_floats"][s0:s1] = take(m * ms * om_d, np.float32).reshape(m, ms, om_d)
             dst["seats"][s0:s1] = take(m, np.int16)

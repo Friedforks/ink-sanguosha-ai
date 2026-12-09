@@ -27,6 +27,8 @@ checkpoints/military8_v2/
 checkpoints/kingdoms/
 checkpoints/kingdoms_v2/
 checkpoints/v3_*/
+checkpoints/archive_*/
+checkpoints/v4_*/
 
 # Local environment & temporary logs
 .env*
