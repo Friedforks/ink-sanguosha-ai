@@ -62,14 +62,14 @@
   "identity": {
     "mode": "identity",
     "players": 5,
-    "ruleset": "mixed",
+    "ruleset": "all",
     "onnx": "ink_policy.onnx",
     "vocab": "vocab.json",
-    "vs_heuristic": 0.365,
-    "vs_random": 0.6933,
-    "updates": 180,
-    "elapsed_min": 24.93,
-    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy.onnx (13.30 MB) | max_diff=3.81e-06 rel=4.64e-07 prob=0.00e+00 | CPU b=1: 1.15ms | b=5(139-draft): 3.25ms"
+    "vs_heuristic": 0.46,
+    "vs_random": 0.72,
+    "updates": 280,
+    "elapsed_min": 45.11,
+    "export_log": "Exported C:\\Users\\Chixiyu\\Documents\\Codex\\2026-12-06\\new-chat\\outputs\\ink-sanguosha-ai\\checkpoints\\ink_policy.onnx (13.30 MB) | max_diff=9.54e-06 rel=3.43e-07 prob=0.00e+00 | CPU b=1: 1.21ms | b=5(139-draft): 3.54ms"
   },
   "military8": {
     "mode": "military8",

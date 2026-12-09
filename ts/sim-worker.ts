@@ -12,6 +12,7 @@ import {
   type BinaryBatchBuffers,
 } from './featurizer';
 import { chooseHeuristicOption } from './heuristic';
+import { HeroBalancer, isHeroPickDecision } from './hero-balancer';
 import { isCompetitiveMode, vocabSpecForMode } from './vocab';
 
 type SeatPolicy = 'rl' | 'opp' | 'heuristic' | 'random';
@@ -20,6 +21,7 @@ interface EnvSlot {
   id: number;
   game: Game;
   policies: SeatPolicy[];
+  balancedDraft: boolean;
   steps: number;
   maxSteps: number;
   prevHp: number[];
@@ -42,6 +44,7 @@ interface Config {
   shapingWeight: number;
   seatPolicies: SeatPolicy[];
   randomizePolicies: boolean;
+  balancedHeroRatio: number;
 }
 
 let cfg: Config = {
@@ -53,12 +56,14 @@ let cfg: Config = {
   shapingWeight: 0.0,
   seatPolicies: ['rl', 'rl', 'rl', 'rl', 'rl'],
   randomizePolicies: false,
+  balancedHeroRatio: 0,
 };
 
 let seedCounter = 1;
 let epCounter = 0;
 const envs: EnvSlot[] = [];
 let batchBufs: BinaryBatchBuffers = allocBatchBuffers(1, 'identity');
+let heroBalancer: HeroBalancer | null = null;
 
 function nextSeed(): number {
   seedCounter = (Math.imul(seedCounter, 1664525) + 1013904223) >>> 0;
@@ -120,12 +125,15 @@ function getReserves(g: Game): number[] {
 function createSlot(id: number): EnvSlot {
   const ep = epCounter++;
   const rs: Ruleset = cfg.ruleset === 'mixed' ? (ep % 2 === 0 ? 'all' : 'standard') : cfg.ruleset;
-  const g = createGame(makeNames(cfg.numPlayers), nextSeed(), rs, 'random', cfg.mode);
+  const balancedDraft = cfg.balancedHeroRatio > 0 && (ep % 10) < Math.round(cfg.balancedHeroRatio * 10);
+  const draftMode = balancedDraft && cfg.mode !== 'kingdoms' && !isCompetitiveMode(cfg.mode) ? 'free' : 'random';
+  const g = createGame(makeNames(cfg.numPlayers), nextSeed(), rs, draftMode, cfg.mode);
   const maxSteps = cfg.numPlayers >= 7 || cfg.mode === 'kingdoms' ? 2800 : cfg.mode === 'team3v3' ? 1800 : 1400;
   return {
     id,
     game: g,
     policies: makePolicies(ep),
+    balancedDraft,
     steps: 0,
     maxSteps,
     prevHp: g.players.map((p) => p.hp),
@@ -215,6 +223,7 @@ function advanceUntilRL(slot: EnvSlot, envIdx: number, completed: CompletedEpiso
       const fresh = createSlot(slot.id);
       slot.game = fresh.game;
       slot.policies = fresh.policies;
+      slot.balancedDraft = fresh.balancedDraft;
       slot.steps = 0;
       slot.prevHp = fresh.prevHp;
       slot.prevReserves = fresh.prevReserves;
@@ -227,6 +236,19 @@ function advanceUntilRL(slot: EnvSlot, envIdx: number, completed: CompletedEpiso
       continue;
     }
     const seat = g.decision.seat;
+    if (slot.balancedDraft && g.phase === '选将' && heroBalancer && isHeroPickDecision(g.decision.options)) {
+      const choiceId = heroBalancer.pickOption(g.decision.options, () => nextRandInt(1_000_000) / 1_000_000);
+      for (let k = 0; k < g.players.length; k++) slot.prevHp[k] = g.players[k].hp;
+      slot.prevReserves = getReserves(g);
+      try {
+        act(g, seat, g.decision.id, choiceId);
+      } catch {
+        g.winner = '和局';
+        continue;
+      }
+      slot.steps++;
+      continue;
+    }
     const pol = slot.policies[seat];
     if (pol === 'rl' || pol === 'opp') {
       const handSig = g.players[seat].hand.join(',') + '|' + g.players[seat].equip.join(',');
@@ -247,6 +269,9 @@ function advanceUntilRL(slot: EnvSlot, envIdx: number, completed: CompletedEpiso
     } else {
       const opts = g.decision.options;
       choiceId = opts[nextRandInt(opts.length)].id;
+    }
+    if (!slot.balancedDraft && g.phase === '选将' && heroBalancer && isHeroPickDecision(g.decision.options)) {
+      heroBalancer.recordChoice(g.decision.options, choiceId);
     }
     for (let k = 0; k < g.players.length; k++) slot.prevHp[k] = g.players[k].hp;
     slot.prevReserves = getReserves(g);
@@ -311,6 +336,9 @@ function handleFrame(cmd: number, payload: Buffer): void {
         const rawAct = payload.readInt32LE(i * 4);
         const idx = rawAct < 0 ? 0 : rawAct >= opts.length ? opts.length - 1 : rawAct;
         const chosenId = opts[idx].id;
+        if (!slot.balancedDraft && g.phase === '选将' && heroBalancer && isHeroPickDecision(opts)) {
+          heroBalancer.recordChoice(opts, chosenId);
+        }
         const isPlayMenu = opts.some((o) => o.id === 'end');
         if (isPlayMenu) {
           slot.lastPlayOptId = chosenId !== 'end' ? chosenId : null;
@@ -349,10 +377,12 @@ function handleFrame(cmd: number, payload: Buffer): void {
       shapingWeight: msg.shapingWeight ?? 0,
       seatPolicies: msg.seatPolicies ?? Array(msg.numPlayers ?? 5).fill('rl'),
       randomizePolicies: msg.randomizePolicies ?? false,
+      balancedHeroRatio: Number(msg.balancedHeroRatio ?? 0),
     };
     seedCounter = cfg.seedBase >>> 0 || 1;
     epCounter = 0;
     envs.length = 0;
+    heroBalancer = cfg.balancedHeroRatio > 0 ? new HeroBalancer(mode, cfg.ruleset) : null;
     batchBufs = allocBatchBuffers(cfg.numEnvs, mode);
     const completed: CompletedEpisode[] = [];
     for (let i = 0; i < cfg.numEnvs; i++) {

@@ -98,7 +98,7 @@ flowchart TD
 | 路由 | 模型文件 | 体积 / 参数 | PPO 训练轮数 | vs Random 胜率 | vs Heuristic v2 胜率 | 实测 CPU 推理延迟 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 纯标准五人身份 | `checkpoints/ink_policy_standard.onnx` | 13.30 MB / 3.76M | 160 Updates | **79.3%** | **44.0%** | `b=1`: **1.26 ms** / `b=5`: **3.33 ms** |
-| 经典五人身份 | `checkpoints/ink_policy.onnx` | 13.30 MB / 3.76M | 180 Updates | **69.3%** | **36.5%** | `b=1`: **1.15 ms** / `b=5`: **3.25 ms** |
+| 经典五人身份 | `checkpoints/ink_policy.onnx` | 13.30 MB / 3.76M | 280 Best (320 · 全 138 将均衡) | **72.0%** | **46.0%** | `b=1`: **1.21 ms** / `b=5`: **3.54 ms** |
 | 八人军争 | `checkpoints/ink_policy_military8.onnx` | 13.30 MB / 3.76M | 70 Best (140) | **60.7%** | **60.5%** | `b=1`: **1.22 ms** / `b=5`: **3.12 ms** |
 | 经典国战双将 | `checkpoints/ink_policy_kingdoms.onnx` | 13.32 MB / 3.77M | 180 Updates | **79.3%** | **38.0%** | `b=1`: **1.22 ms** / `b=5`: **3.60 ms** |
 | 单挑擂台 (1v1) | `checkpoints/ink_policy_duel1v1.onnx` | 13.31 MB / 3.77M | 160 Updates | **100.0%** | **52.0%** | `b=1`: **0.97 ms** / `b=5`: **3.32 ms** |
@@ -164,7 +164,7 @@ Windows 下也提供了 [`start-ai-server.ps1`](start-ai-server.ps1) 与公网�
 以下训练/TS 测试命令需将本仓库与主游戏仓库 [`ink-sanguosha`](https://github.com/Friedforks/ink-sanguosha) 置于同一父目录（例如 `outputs/ink-sanguosha` 与 `outputs/ink-sanguosha-ai`），并在**父目录**执行：
 
 ```powershell
-# 1. 运行 TS 特征提取与防信息泄漏单元测试
+# 1. 运行 TS 特征提取、HeroBalancer 均衡覆写与防信息泄漏单元测试
 node --import ./ink-sanguosha/node_modules/tsx/dist/loader.mjs --test ink-sanguosha-ai/ts/featurizer.test.ts
 
 # 2. 运行 PyTorch 模型前向/梯度与 ONNX 导出数值对齐测试

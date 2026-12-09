@@ -32,7 +32,7 @@ MODE_SPECS = [
     {
         "key": "team2v2",
         "players": 4,
-        "ruleset": "mixed",
+        "ruleset": "all",
         "bc_games": 2000,
         "bc_epochs": 8,
         "ppo_updates": 160,
@@ -45,7 +45,7 @@ MODE_SPECS = [
     {
         "key": "team3v3",
         "players": 6,
-        "ruleset": "mixed",
+        "ruleset": "all",
         "bc_games": 1600,
         "bc_epochs": 8,
         "ppo_updates": 160,
@@ -84,13 +84,17 @@ MODE_SPECS = [
     {
         "key": "identity",
         "players": 5,
-        "ruleset": "mixed",
-        "bc_games": 2200,
+        "ruleset": "all",
+        "bc_games": 4000,
         "bc_epochs": 8,
-        "ppo_updates": 180,
-        "eval_every": 45,
+        "ppo_updates": 320,
+        "eval_every": 40,
         "eval_games": 200,
         "belief_coef": 0.45,
+        "lr": "6e-5",
+        "critic_warmup": "6",
+        "ent_start": "0.002",
+        "ent_end": "0.0005",
         "onnx": "ink_policy.onnx",
         "vocab": "vocab.json",
     },
@@ -200,37 +204,43 @@ def main() -> None:
             )
 
             # 3. Train PPO + PFSP + Heuristic League
-            run_cmd(
-                [
-                    PYTHON,
-                    str(AI_DIR / "py" / "train_ppo.py"),
-                    "--init-from",
-                    str(bc_ckpt),
-                    "--save-dir",
-                    str(save_dir),
-                    "--log-dir",
-                    str(log_dir),
-                    "--mode",
-                    key,
-                    "--players",
-                    str(spec["players"]),
-                    "--ruleset",
-                    spec["ruleset"],
-                    "--workers",
-                    str(args.workers),
-                    "--envs-per-worker",
-                    str(args.envs_per_worker),
-                    "--updates",
-                    str(spec["ppo_updates"]),
-                    "--eval-every",
-                    str(spec["eval_every"]),
-                    "--eval-games",
-                    str(spec["eval_games"]),
-                    "--belief-coef",
-                    str(spec["belief_coef"]),
-                ],
-                f"{key}:train-ppo",
-            )
+            ppo_cmd = [
+                PYTHON,
+                str(AI_DIR / "py" / "train_ppo.py"),
+                "--init-from",
+                str(bc_ckpt),
+                "--save-dir",
+                str(save_dir),
+                "--log-dir",
+                str(log_dir),
+                "--mode",
+                key,
+                "--players",
+                str(spec["players"]),
+                "--ruleset",
+                spec["ruleset"],
+                "--workers",
+                str(args.workers),
+                "--envs-per-worker",
+                str(args.envs_per_worker),
+                "--updates",
+                str(spec["ppo_updates"]),
+                "--eval-every",
+                str(spec["eval_every"]),
+                "--eval-games",
+                str(spec["eval_games"]),
+                "--belief-coef",
+                str(spec["belief_coef"]),
+            ]
+            if "lr" in spec:
+                ppo_cmd.extend(["--lr", str(spec["lr"])])
+            if "critic_warmup" in spec:
+                ppo_cmd.extend(["--critic-warmup", str(spec["critic_warmup"])])
+            if "ent_start" in spec:
+                ppo_cmd.extend(["--ent-start", str(spec["ent_start"])])
+            if "ent_end" in spec:
+                ppo_cmd.extend(["--ent-end", str(spec["ent_end"])])
+            run_cmd(ppo_cmd, f"{key}:train-ppo")
         else:
             print(f"\n>>> [{key}:skip-train] Using existing checkpoint {ppo_best}", flush=True)
 

@@ -89,6 +89,7 @@ class VectorSimPool:
         shaping_weight: float = 0.0,
         seat_policies: list[str] | None = None,
         randomize_policies: bool = False,
+        balanced_hero_ratio: float = 0.0,
     ):
         self.num_workers = num_workers
         self.envs_per_worker = envs_per_worker
@@ -108,6 +109,7 @@ class VectorSimPool:
                     "shapingWeight": shaping_weight,
                     "seatPolicies": seat_policies or ["rl"] * num_players,
                     "randomizePolicies": randomize_policies,
+                    "balancedHeroRatio": balanced_hero_ratio,
                 }
             )
 

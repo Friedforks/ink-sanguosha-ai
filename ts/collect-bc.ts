@@ -4,6 +4,7 @@ import type { Ruleset } from '../../ink-sanguosha/game/catalog';
 import type { TableMode } from '../../ink-sanguosha/game/room-rules';
 import { act, createGame } from '../../ink-sanguosha/game/engine';
 import { competitiveWinReward, encodeDecision, kingdomWinReward, roleWinReward } from './featurizer';
+import { HeroBalancer, isHeroPickDecision } from './hero-balancer';
 import { chooseHeuristicOption } from './heuristic';
 import {
   COMP_SEAT_FLOAT_DIM,
@@ -40,9 +41,11 @@ const numPlayers = argNum('players', 5);
 const rulesetArg = argStr('ruleset', 'standard');
 const mode = argStr('mode', 'identity') as TableMode;
 const seedStart = argNum('seed', 10000);
+const balancedRatio = Math.max(0, Math.min(1, argNum('balanced-hero-ratio', 0.7)));
 const outDir = argStr('out', path.resolve('ink-sanguosha-ai/data/bc'));
 const isKg = mode === 'kingdoms';
 const isComp = isCompetitiveMode(mode);
+const heroBalancer = new HeroBalancer(mode, rulesetArg as Ruleset | 'mixed');
 const activeVocab = vocabSpecForMode(mode);
 const sIntDim = activeVocab.seatIntDim;
 const sFloatDim = isKg ? KINGDOM_SEAT_FLOAT_DIM : isComp ? COMP_SEAT_FLOAT_DIM : SEAT_FLOAT_DIM;
@@ -52,7 +55,7 @@ fs.writeFileSync(path.join(outDir, 'vocab.json'), JSON.stringify(activeVocab, nu
 const names = Array.from({ length: numPlayers }, (_, i) => 'P' + (i + 1));
 
 // Pre-estimate buffer capacity (avg ~260 multi-option decisions per 8p game)
-const MAX_SAMPLES = Math.min(800_000, numGames * (numPlayers >= 7 ? 320 : 220));
+const MAX_SAMPLES = Math.min(1_200_000, numGames * (numPlayers >= 7 ? 320 : 240));
 
 const globalBuf = new Float32Array(MAX_SAMPLES * GLOBAL_DIM);
 const seatIntBuf = new Int16Array(MAX_SAMPLES * MAX_SEATS * sIntDim);
@@ -71,10 +74,14 @@ let count = 0;
 let completedGames = 0;
 const winnerCounts: Record<string, number> = {};
 
+const balancedMod = Math.round(balancedRatio * 10);
+
 for (let gi = 0; gi < numGames; gi++) {
   if (count >= MAX_SAMPLES - 900) break;
   const rs: Ruleset = rulesetArg === 'mixed' ? (gi % 2 === 0 ? 'all' : 'standard') : (rulesetArg as Ruleset);
-  const g = createGame(names, seedStart + gi, rs, 'random', mode);
+  const useBalanced = (gi % 10) < balancedMod;
+  const draftMode = useBalanced && !isKg && !isComp ? 'free' : 'random';
+  const g = createGame(names, seedStart + gi, rs, draftMode, mode);
   const gameSampleSeats: number[] = [];
   const startIdx = count;
   let steps = 0;
@@ -83,9 +90,13 @@ for (let gi = 0; gi < numGames; gi++) {
   let crashed = false;
   while (!g.winner && g.decision && steps < maxSteps) {
     const opts = g.decision.options;
-    const chosenId = chooseHeuristicOption(g);
-    // Only record non-trivial decisions (>1 legal option) so BC focuses on real choices
-    if (opts.length > 1 && count < MAX_SAMPLES) {
+    const isBalancedPick = useBalanced && g.phase === '选将' && isHeroPickDecision(opts);
+    const chosenId = isBalancedPick ? heroBalancer.pickOption(opts) : chooseHeuristicOption(g);
+    if (!useBalanced && g.phase === '选将' && isHeroPickDecision(opts)) {
+      heroBalancer.recordChoice(opts, chosenId);
+    }
+    // Only record non-trivial decisions (>1 legal option), skipping forced balanced-draft picks
+    if (!isBalancedPick && opts.length > 1 && count < MAX_SAMPLES) {
       const enc = encodeDecision(g, true);
       const actionIdx = enc.optionIds.indexOf(chosenId);
       if (actionIdx >= 0) {
@@ -154,6 +165,8 @@ const meta = {
   numPlayers,
   ruleset: rulesetArg,
   mode,
+  balancedHeroRatio: balancedRatio,
+  heroCoverage: heroBalancer.stats(),
   winnerCounts,
   vocab: activeVocab,
 };

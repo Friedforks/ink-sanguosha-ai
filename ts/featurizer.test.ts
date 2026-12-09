@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { act, createGame } from '../../ink-sanguosha/game/engine';
 import { encodeDecision } from './featurizer';
 import { chooseHeuristicOption } from './heuristic';
+import { HeroBalancer, isHeroPickDecision } from './hero-balancer';
 import { vocabSpecForMode } from './vocab';
 
 test('featurizer produces finite, in-range tensors across ALL 7 modes', () => {
@@ -128,4 +129,21 @@ test('heuristic bot strongly beats random bots in 5p standard', () => {
   const winRate = heurWins / total;
   console.log(`1 Heuristic vs 4 Random win rate: ${(winRate * 100).toFixed(1)}% (${heurWins}/${total})`);
   assert.ok(winRate > 0.55, `Expected heuristic win rate > 55% in 5p, got ${(winRate * 100).toFixed(1)}%`);
+});
+
+test('HeroBalancer gives uniform coverage across all 138 identity heroes', () => {
+  const bal = new HeroBalancer('identity', 'all');
+  const names = ['P1', 'P2', 'P3', 'P4', 'P5'];
+  for (let i = 0; i < 300; i++) {
+    const g = createGame(names, 9000 + i, 'all', 'free', 'identity');
+    while (!g.winner && g.decision && g.phase === '选将') {
+      const opts = g.decision.options;
+      const choice = isHeroPickDecision(opts) ? bal.pickOption(opts) : opts[0].id;
+      act(g, g.decision.seat, g.decision.id, choice);
+    }
+  }
+  const st = bal.stats();
+  assert.equal(st.poolSize, 138);
+  assert.equal(st.covered, 138);
+  assert.ok(st.max - st.min <= 2, `Expected max-min <= 2, got min=${st.min} max=${st.max}`);
 });

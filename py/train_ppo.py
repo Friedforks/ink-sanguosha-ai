@@ -131,6 +131,7 @@ def main() -> None:
     parser.add_argument("--eval-games", type=int, default=200)
     parser.add_argument("--league-snapshot-every", type=int, default=25)
     parser.add_argument("--max-league-size", type=int, default=10)
+    parser.add_argument("--balanced-hero-ratio", type=float, default=0.70)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -156,6 +157,7 @@ def main() -> None:
         shaping_weight=args.shaping_start,
         seat_policies=["rl"] * args.players,
         randomize_policies=False,
+        balanced_hero_ratio=args.balanced_hero_ratio,
     )
     comp_team_map = {
         "team2v2": ["rl", "heuristic", "heuristic", "rl"],
@@ -182,6 +184,7 @@ def main() -> None:
         shaping_weight=args.shaping_start,
         seat_policies=league_policies,
         randomize_policies=True,
+        balanced_hero_ratio=args.balanced_hero_ratio,
     )
     mix_pool = VectorSimPool(
         num_workers=heur_workers,
@@ -193,6 +196,7 @@ def main() -> None:
         shaping_weight=args.shaping_start,
         seat_policies=mix_policies,
         randomize_policies=True,
+        balanced_hero_ratio=args.balanced_hero_ratio,
     )
 
     vocab = sp_pool.vocab
