@@ -12,11 +12,17 @@ $Uvicorn = Join-Path $AiRoot ".venv\Scripts\uvicorn.exe"
 $ServeDir = Join-Path $AiRoot "serve"
 $Cloudflared = Join-Path $AiRoot "bin\cloudflared.exe"
 
-# 1. Start local 3-mode ONNX AI server with live online learning
+# 1. Start local ONNX AI server (online learning OFF by default; promote via the offline gate)
 if (-not (Get-NetTCPConnection -LocalPort $AiPort -State Listen -ErrorAction SilentlyContinue)) {
-    Write-Host "[1/3] Starting 3-mode ONNX AI server (with online learning) on http://127.0.0.1:$AiPort ..." -ForegroundColor Cyan
-    $env:INK_ONLINE_ENABLED = "1"
+    Write-Host "[1/3] Starting ONNX AI server (online learning off, offline-gate promotion) on http://127.0.0.1:$AiPort ..." -ForegroundColor Cyan
+    $env:INK_ONLINE_ENABLED = "0"
     $env:INK_ONLINE_DEVICE = "cpu"
+    if (-not $env:INK_ADMIN_TOKEN) {
+        $bytes = New-Object byte[] 32
+        [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+        $env:INK_ADMIN_TOKEN = [BitConverter]::ToString($bytes).Replace("-", "")
+        Write-Host "      Generated INK_ADMIN_TOKEN: $env:INK_ADMIN_TOKEN" -ForegroundColor Yellow
+    }
     Start-Process -FilePath $Uvicorn -ArgumentList "server:app", "--app-dir", $ServeDir, "--host", "127.0.0.1", "--port", "$AiPort" -WindowStyle Minimized
     for ($i = 0; $i -lt 25; $i++) {
         Start-Sleep -Milliseconds 300

@@ -14,6 +14,14 @@ $Cloudflared = Join-Path $Root "bin\cloudflared.exe"
 $listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 if (-not $listening) {
     Write-Host "[1/2] Starting local ONNX inference server on http://127.0.0.1:$Port ..." -ForegroundColor Cyan
+    # Online learning is OFF by default; management endpoints need this token.
+    $env:INK_ONLINE_ENABLED = "0"
+    if (-not $env:INK_ADMIN_TOKEN) {
+        $bytes = New-Object byte[] 32
+        [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+        $env:INK_ADMIN_TOKEN = [BitConverter]::ToString($bytes).Replace("-", "")
+        Write-Host "      Generated INK_ADMIN_TOKEN: $env:INK_ADMIN_TOKEN" -ForegroundColor Yellow
+    }
     Start-Process -FilePath $Uvicorn -ArgumentList "server:app", "--app-dir", $ServeDir, "--host", "127.0.0.1", "--port", "$Port" -WindowStyle Minimized
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 300

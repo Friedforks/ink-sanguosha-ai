@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 os.environ["INK_ONLINE_ENABLED"] = "0"  # Keep background thread off during unit tests
+os.environ["INK_ADMIN_TOKEN"] = "test-admin-token"  # Management endpoints require this
 
 AI_DIR = Path(__file__).resolve().parents[1]
 if str(AI_DIR / "serve") not in sys.path:
@@ -447,6 +448,56 @@ class TestServerAndOnlineLearner(unittest.TestCase):
             self.assertEqual(st, 200)
             body = json.loads(raw)
             self.assertIn(body["choice"], ("card:10", "end"))
+
+    def test_admin_endpoints_require_token(self) -> None:
+        token = {"Authorization": "Bearer test-admin-token"}
+        # Without a token header: 401 on all three management endpoints.
+        for method, path in (
+            ("GET", "/online/stats"),
+            ("POST", "/online/flush/identity"),
+            ("POST", "/admin/reload/identity"),
+        ):
+            st, _, _ = _asgi_request(method, path, json_body={} if method == "POST" else None)
+            self.assertEqual(st, 401, f"{method} {path}")
+        # Wrong token: 403.
+        wrong = {"Authorization": "Bearer nope"}
+        for method, path in (
+            ("GET", "/online/stats"),
+            ("POST", "/online/flush/identity"),
+            ("POST", "/admin/reload/identity"),
+        ):
+            st, _, _ = _asgi_request(method, path, json_body={} if method == "POST" else None, headers=wrong)
+            self.assertEqual(st, 403, f"{method} {path}")
+        # Correct token: stats works.
+        st, _, raw = _asgi_request("GET", "/online/stats", headers=token)
+        self.assertEqual(st, 200)
+        body = json.loads(raw)
+        self.assertFalse(body["enabled"])
+        # Correct token: flush works (returns ok:False without a base ckpt, but HTTP 200).
+        st, _, raw = _asgi_request("POST", "/online/flush/identity", json_body={}, headers=token)
+        self.assertEqual(st, 200)
+        self.assertIn("ok", json.loads(raw))
+        # Correct token: reload loads the shipped identity ONNX.
+        st, _, raw = _asgi_request("POST", "/admin/reload/identity", json_body={}, headers=token)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw)["ok"])
+
+    def test_online_learning_disabled_by_default(self) -> None:
+        import subprocess
+
+        code = (
+            "import sys; sys.path.insert(0, r'" + str(AI_DIR / "serve") + "'); "
+            "from online_learner import LiveOnlineLearner; "
+            "learner = LiveOnlineLearner(on_swap=lambda k, s: None); "
+            "print(learner.stats()['enabled'])"
+        )
+        env = {k: v for k, v in os.environ.items() if k != "INK_ONLINE_ENABLED"}
+        proc = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=str(AI_DIR),
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "False")
 
 
 if __name__ == "__main__":

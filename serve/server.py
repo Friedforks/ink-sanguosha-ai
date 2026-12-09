@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -12,11 +13,12 @@ from typing import Any
 
 import numpy as np
 import onnxruntime as ort
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from online_learner import LiveOnlineLearner, make_optimized_ort_session
+from trajectory_log import TrajectoryLogger
 
 AI_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_ONNX = Path(os.environ.get("INK_ONNX_PATH", str(AI_DIR / "checkpoints" / "ink_policy.onnx")))
@@ -55,6 +57,24 @@ def _swap_session(route_key: str, new_sess: ort.InferenceSession) -> None:
 
 
 _online_learner = LiveOnlineLearner(on_swap=_swap_session)
+_trajectory_log = TrajectoryLogger()
+
+# Management endpoints are reachable through public tunnels (cloudflared), so
+# source IP checks are meaningless; an explicit bearer token is required.
+ADMIN_TOKEN = os.environ.get("INK_ADMIN_TOKEN", "")
+
+
+def _require_admin(authorization: str | None) -> None:
+    if not ADMIN_TOKEN:
+        raise HTTPException(status_code=503, detail="管理接口未配置（设置 INK_ADMIN_TOKEN）。")
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="缺少管理令牌。")
+    if not hmac.compare_digest(token, ADMIN_TOKEN):
+        raise HTTPException(status_code=403, detail="管理令牌有误。")
+
 
 # Per-seat anti-cancel-loop memory for live OpenAI requests
 _cancel_guards: dict[str, dict[str, Any]] = {}
@@ -1293,18 +1313,21 @@ def health() -> dict[str, Any]:
 
 
 @app.get("/online/stats")
-def online_stats() -> dict[str, Any]:
+def online_stats(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _require_admin(authorization)
     return _online_learner.stats()
 
 
 @app.post("/online/flush/{route_key}")
-def online_flush(route_key: str) -> dict[str, Any]:
+def online_flush(route_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    _require_admin(authorization)
     return _online_learner.force_flush_and_update(route_key)
 
 
 @app.post("/admin/reload/{route_key}")
-def admin_reload(route_key: str) -> dict[str, Any]:
+def admin_reload(route_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     """Zero-downtime ONNX reload from disk (no process restart, zero 502s)."""
+    _require_admin(authorization)
     with _sess_lock:
         _sessions.pop(route_key, None)
     sess, _, _ = get_runtime(route_key)
@@ -1438,6 +1461,7 @@ def _decide_from_table_and_decision(
                     is_draft=False,
                     was_correction=bool(correction),
                 )
+                _trajectory_log.record(route_key, seat_num, table, decision, choice, bool(correction))
             if was_loop_abort:
                 _online_learner.record_loop_penalty(route_key, seat_num, penalty=-0.30)
     except Exception as exc:

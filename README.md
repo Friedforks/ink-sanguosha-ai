@@ -84,10 +84,11 @@ flowchart TD
    - 通过二进制管道驱动多进程 Node.js `sim-worker` 向量池（`VectorSimPool`），按席位时序拼接独立决策轨迹（`SeatTrajectory`）计算 GAE（`gamma = 0.99`, `gae_lambda = 0.95`）。
    - 三路混合并发训练池：**50% 纯自博弈 + 25% PFSP（Prioritized Fictitious Self-Play）历史联赛快照 + 25% 启发式基线锚定**，防止策略循环或退化。
    - 关键参数：`clip_eps = 0.15`、`belief_coef = 0.45`、`value_coef = 0.65`、`critic_warmup = 3`、`shaping_anneal` 奖励塑形退火。
-3. **Stage 3 — 线上 KL 锚定持续微调（[`serve/online_learner.py`](serve/online_learner.py)）**
-   - 默认开启（`INK_ONLINE_ENABLED=1`），在玩家/AI 实战过程中零阻塞采集步级交互。
-   - 构造稠密即时奖励（`0.16 * Δenemy_hp - 0.16 * Δally_hp + 0.08 * Δmy_hp + 0.02 * Δhand`，纠错/死循环惩罚）+ 终局胜负回报，混入历史 Replay 抗遗忘。
-   - 执行保底截断 PPO + 基准参考网络 KL 惩罚（`lr = 1.5e-5`, `kl_coef = 0.30`）；仅当 `kl <= 0.12` 且 ONNX 数值校验通过后，才原子替换磁盘与内存推理会话。
+3. **Stage 3 — 在线微调（默认关闭）与离线晋升门禁（[`serve/online_learner.py`](serve/online_learner.py) + [`py/promote_checkpoint.py`](py/promote_checkpoint.py)）**
+   - 生产环境**默认关闭**（`INK_ONLINE_ENABLED=0`）：未经离线验证的在线微步更新可能使策略漂移（卖血将、内奸收益被血量差奖励误导）。
+   - 默认只以脱敏轨迹日志（`INK_TRAJECTORY_LOG=1`，[`serve/trajectory_log.py`](serve/trajectory_log.py)）异步落盘高质量样本，供离线批处理微调使用。
+   - 需要换装新模型时，先离线用 `py/promote_checkpoint.py` 跑 `eval_arena` 固定基准评测，通过不退化门禁（vs Heuristic 不低于基线 −3%、vs Random ≥ 50%）后才导出 ONNX 并携带 `INK_ADMIN_TOKEN` 调用 `POST /admin/reload/{route}` 原子热替换。
+   - 确需实时在线学习时显式设置 `INK_ONLINE_ENABLED=1`（KL 锚定微步 PPO + `max_kl_gate` 硬门依然生效）。
 
 ---
 
@@ -144,18 +145,22 @@ Windows 下也提供了 [`start-ai-server.ps1`](start-ai-server.ps1) 与公网�
 | `GET /` / `GET /health` | 健康检查 | 返回全 7 路由模型加载状态（`standard` / `identity` / `military8` / `kingdoms` / `duel1v1` / `team2v2` / `team3v3`）与在线学习实时统计 |
 | `POST /decide` | 主推理接口 | 支持 **结构化牌局包** `{"table": {...}, "decision": {...}, "correction": ...}`（自动路由全部 7 个模式并触发可选在线记录，返回 `{"choice", "route", "latencyMs"}`）；同时兼容 **原始张量包** `DecideRequest` |
 | `POST /v1/chat/completions`<br/>`POST /chat/completions` | OpenAI 兼容接口 | 读取最后一条 `user` JSON 中的 `table` 与 `decision`，返回 `{"choice": "<id>"}`（普通桌聊请求返回 `{"speak": false}` 避免报错） |
-| `GET /online/stats` | 在线学习监控 | 返回各路由缓存样本数、已应用更新次数、最近一次 KL 与 Loss |
-| `POST /online/flush/{route_key}` | 手动触发在线更新 | 立即结算指定路由的活跃轨迹并执行 KL 锚定微调更新 |
-| `POST /admin/reload/{route_key}` | 热重载 ONNX | 无停机重新从磁盘加载指定路由的 `.onnx` 模型 |
+| `GET /online/stats` | 在线学习监控（**需鉴权**） | 返回各路由缓存样本数、已应用更新次数、最近一次 KL 与 Loss |
+| `POST /online/flush/{route_key}` | 手动触发在线更新（**需鉴权**） | 立即结算指定路由的活跃轨迹并执行 KL 锚定微调更新 |
+| `POST /admin/reload/{route_key}` | 热重载 ONNX（**需鉴权**） | 无停机重新从磁盘加载指定路由的 `.onnx` 模型 |
+
+以上三个管理端点要求请求头携带 `Authorization: Bearer <INK_ADMIN_TOKEN>`（常量时间比较）；未配置令牌时返回 503，未携带返回 401，令牌错误返回 403。这些端点经公网隧道可达，不能依赖来源 IP 防护。
 
 ### 环境变量
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
 | `INK_ONNX_PATH` | `checkpoints/ink_policy.onnx` | 默认经典身份模式 ONNX 路径；同目录下自动加载其余 6 个模式专属 `.onnx` 模型 |
-| `INK_ONLINE_ENABLED` | `1` | 设为 `0` 可关闭后台在线持续学习线程（纯只读推理） |
-| `INK_ONLINE_MIN_STEPS` | `32` | 触发一次后台微步 PPO 更新所需的新增有效决策步数 |
+| `INK_ONLINE_ENABLED` | `0` | 生产默认关闭在线持续学习；显式设为 `1` 才启用（纯只读推理与脱敏轨迹记录不受影响） |
+| `INK_ONLINE_MIN_STEPS` | `64` | 启用在线学习时，触发一次后台微步 PPO 更新所需的新增有效决策步数 |
 | `INK_ONLINE_DEVICE` | `auto` | 在线微调计算设备（`auto` 优先 CUDA，可设为 `cpu` 避免显存抢占） |
+| `INK_ADMIN_TOKEN` | 空 | `/online/stats`、`/online/flush/*`、`/admin/reload/*` 的 Bearer 管理令牌；未配置时这些端点返回 503 |
+| `INK_TRAJECTORY_LOG` | `0` | 设为 `1` 后以脱敏 JSONL 异步记录每步决策（无名字/聊天/密钥），路径可用 `INK_TRAJECTORY_PATH` 指定 |
 
 ---
 
@@ -184,7 +189,7 @@ node --import ./ink-sanguosha/node_modules/tsx/dist/loader.mjs ink-sanguosha-ai/
 .\ink-sanguosha-ai\.venv\Scripts\python.exe ink-sanguosha-ai\py\export_onnx.py --ckpt ink-sanguosha-ai/checkpoints/ppo_best.pt --out ink-sanguosha-ai/checkpoints/ink_policy_duel1v1.onnx
 ```
 
-> 注：`serve/online_learner.py` 的在线微调会加载各自模式对应的 PyTorch Checkpoint（`checkpoints/v3_{mode}/ppo_best.pt`）。若未保留训练期的 `.pt` 权重，推理仍可直接使用 `.onnx` 正常工作，或将 `INK_ONLINE_ENABLED=0` 关闭微调线程。
+> 注：`serve/online_learner.py` 的在线微调会加载各自模式对应的 PyTorch Checkpoint（`checkpoints/v4_{mode}/ppo_best.pt`，回退 `v3_{mode}/ppo_best.pt`）。若未保留训练期的 `.pt` 权重，推理仍可直接使用 `.onnx` 正常工作；生产默认 `INK_ONLINE_ENABLED=0`，无需微调线程。
 
 ---
 

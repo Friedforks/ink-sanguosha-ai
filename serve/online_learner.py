@@ -170,7 +170,11 @@ class LiveOnlineLearner:
         self.lr = lr
         self.kl_coef = kl_coef
         self.max_kl_gate = max_kl_gate
-        self.enabled = os.environ.get("INK_ONLINE_ENABLED", "1") != "0"
+        # Production default is OFF: live micro-updates can drift the policy
+        # (sell-HP heroes, the renegade role) without offline verification.
+        # Enable explicitly with INK_ONLINE_ENABLED=1 and promote via the
+        # offline gate (py/promote_checkpoint.py) instead.
+        self.enabled = os.environ.get("INK_ONLINE_ENABLED", "0") == "1"
 
         ckpt_root = AI_DIR / "checkpoints"
 
